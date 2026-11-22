@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-이벤트 신호 봇 (페이퍼 트레이딩 기록 + 텔레그램 알림) — 빌드 2026-11-17e
+이벤트 신호 봇 (페이퍼 트레이딩 기록 + 텔레그램 알림) — 빌드 2026-11-22g
   FR  펀딩비 숏쏠림 롱      (횡보 쪽 · v5 변형 D)
   VS  거래량 폭발 추종       (추세 쪽 · 2026-10-22 사전등록 검증 A·B 합격)
 
@@ -14,6 +14,15 @@ VS  대상 VS_SYMBOLS 39개 (검증 A·B 코인 합집합)
     → 변화 방향으로 진입 (롱·숏 모두 · 연속 발생 시 첫 봉만) / 12시간 후 청산
     검증: A +72.4bp(p=.002) / B +47.7bp(p=.002), 비용 차감 전
 공통  손익 = 가격 + 보유 중 펀딩(받으면 +, 내면 −) − 왕복 11bp
+매크로 (2026-11-22 추가 · 진입 규칙은 그대로, '기록·알림'만)
+    미국 10년 실질금리(TIPS, FRED DFII10) + 명목(DGS10) + 기대인플레(T10YIE)를 하루 2회 확인
+    알림: 2.40% 상·하향 돌파 / 20영업일 변화 ±25bp 진입 (하락 원인: 완화형·침체형·혼합형)
+    모든 진입에 실질금리 국면(하락 ≤−10bp / 보합 / 상승 ≥+10bp, 20영업일)을 태그로 기록
+    → 12/22 판정 때 '실질금리 하락·보합 국면에서 롱 성과가 더 좋다'는 사전등록 가설을 함께 검증
+실질금리 필터 (2026-11-22g · 검증 없이 즉시 적용 — Brad 결정)
+    실질금리 '상승' 국면(20영업일 ≥ +10bp)에는 FR 롱·VS 롱 신규 진입 중단
+    차단된 신호도 '그림자 기록'으로 손익을 계속 집계 → 필터가 실제로 도움이 됐는지 사후 비교
+    끄기: Render 환경변수 MACRO_FILTER=0
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 구조 (MEME 앱 패턴)
@@ -49,6 +58,14 @@ FEE_BP = 11.0
 EXPECT = {"FR": "+50.7bp · 승률 52%", "VS": "+48~72bp (비용 전)"}
 RUN_MINUTE = 3
 
+# 매크로 (미국 10년 실질금리)
+FRED_CSV = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={}"
+MACRO_N = 20              # 비교 기간: 20영업일
+MACRO_TAG_BP = 10         # 국면 태그 경계 (±10bp)
+MACRO_ALERT_BP = 25       # 알림 기준 (±25bp)
+MACRO_LEVEL = 2.40        # 레벨 알림 (%)
+MACRO_REFRESH_H = 11      # 하루 2회 갱신
+
 # 신호 on/off — Render 환경변수로 조절 (0 = 신규 진입 중단, 보유분 청산·기록은 계속)
 #   FR_ENABLE / VS_LONG_ENABLE / VS_SHORT_ENABLE   (기본 1)
 def _flag(name):
@@ -58,6 +75,8 @@ def _flag(name):
 FR_ENABLE = _flag("FR_ENABLE")
 VS_LONG_ENABLE = _flag("VS_LONG_ENABLE")
 VS_SHORT_ENABLE = _flag("VS_SHORT_ENABLE")
+MACRO_FILTER = _flag("MACRO_FILTER")
+MACRO_STALE_DAYS = 7       # FRED 값이 이보다 오래되면 필터 적용 안 함
 
 BYBIT = "https://api.bybit.com"
 KST = timezone(timedelta(hours=9))
@@ -174,7 +193,100 @@ def vs_raw(bars):
 
 def _switches():
     o = lambda b: "ON" if b else "OFF"
-    return f"FR {o(FR_ENABLE)} · VS롱 {o(VS_LONG_ENABLE)} · VS숏 {o(VS_SHORT_ENABLE)}"
+    return (f"FR {o(FR_ENABLE)} · VS롱 {o(VS_LONG_ENABLE)} · VS숏 {o(VS_SHORT_ENABLE)}"
+            f" · 실질금리필터 {o(MACRO_FILTER)}")
+
+
+# ───────────────── 매크로: 미국 10년 실질금리 ─────────────────
+def fred_series(sid):
+    """FRED CSV → [(YYYY-MM-DD, float)] 과거→최신. 결측('.')은 건너뜀."""
+    r = requests.get(FRED_CSV.format(sid), timeout=15, headers={"User-Agent": "signal-bot/1.0"})
+    r.raise_for_status()
+    out = []
+    for line in r.text.strip().splitlines()[1:]:
+        parts = line.strip().split(",")
+        if len(parts) < 2:
+            continue
+        try:
+            out.append((parts[0], float(parts[1])))
+        except ValueError:
+            continue
+    return out
+
+
+def macro_tag(d_real_bp):
+    if d_real_bp is None:
+        return "?"
+    return "하락" if d_real_bp <= -MACRO_TAG_BP else "상승" if d_real_bp >= MACRO_TAG_BP else "보합"
+
+
+def macro_cause(d_nom, d_be):
+    """실질 = 명목 − 기대인플레. 실질금리 하락의 원인 구분."""
+    if d_be >= -5:
+        return "완화형 (명목금리↓·기대인플레 유지) → 위험자산에 우호적"
+    if d_be <= -15 and d_nom <= -35:
+        return "침체 공포형 (명목·기대인플레 동반↓) → 위험자산 주의"
+    return "혼합형 (명목·기대인플레 일부 동반↓) → 확인 필요"
+
+
+def macro_snapshot(get_series=fred_series):
+    ser = {k: dict(get_series(sid)) for k, sid in (("real", "DFII10"), ("nom", "DGS10"), ("be", "T10YIE"))}
+    dates = sorted(set(ser["real"]) & set(ser["nom"]) & set(ser["be"]))
+    if len(dates) < MACRO_N + 2:
+        raise RuntimeError("FRED 데이터 부족")
+    d0, d1, dp = dates[-1], dates[-1 - MACRO_N], dates[-2]
+    bp = lambda k, a, b: round((ser[k][a] - ser[k][b]) * 100, 1)
+    snap = {"date": d0, "real": ser["real"][d0], "nom": ser["nom"][d0], "be": ser["be"][d0],
+            "real_prev": ser["real"][dp], "d_real": bp("real", d0, d1), "d_nom": bp("nom", d0, d1),
+            "d_be": bp("be", d0, d1),
+            "d_real_prev": round((ser["real"][dp] - ser["real"][dates[-2 - MACRO_N]]) * 100, 1)}
+    snap["tag"] = macro_tag(snap["d_real"])
+    return snap
+
+
+def macro_line(m):
+    if not m:
+        return "미 실질금리: 데이터 없음"
+    return (f"미 10년 실질금리 {m['real']:.2f}% (20일 {m['d_real']:+.0f}bp · {m['tag']}) "
+            f"· 명목 {m['nom']:.2f}% · 기대인플레 {m['be']:.2f}% [{m['date']}]")
+
+
+def macro_alerts(m):
+    """새 관측치 기준 알림 문구 목록 (상태 없이 전일 대비로 판단 → 중복 없음)."""
+    out = []
+    if m["real_prev"] >= MACRO_LEVEL > m["real"]:
+        out.append(f"🔻 [매크로] 실질금리 {MACRO_LEVEL:.2f}% 하향 돌파 ({m['real_prev']:.2f} → {m['real']:.2f}%)")
+    elif m["real_prev"] < MACRO_LEVEL <= m["real"]:
+        out.append(f"🔺 [매크로] 실질금리 {MACRO_LEVEL:.2f}% 상향 돌파 ({m['real_prev']:.2f} → {m['real']:.2f}%)")
+    if m["d_real"] <= -MACRO_ALERT_BP < m["d_real_prev"]:
+        out.append(f"🟢 [매크로] 실질금리 하락 전환 — 20영업일 {m['d_real']:+.0f}bp\n"
+                   f"원인: {macro_cause(m['d_nom'], m['d_be'])}\n"
+                   f"(명목 {m['d_nom']:+.0f}bp · 기대인플레 {m['d_be']:+.0f}bp)")
+    elif m["d_real"] >= MACRO_ALERT_BP > m["d_real_prev"]:
+        out.append(f"🔴 [매크로] 실질금리 급등 — 20영업일 {m['d_real']:+.0f}bp → 롱 신호에 역풍 구간\n"
+                   f"(명목 {m['d_nom']:+.0f}bp · 기대인플레 {m['d_be']:+.0f}bp)")
+    return out
+
+
+def update_macro(state, now_ms, get_series=fred_series, send=telegram):
+    """하루 2회 FRED 확인. 새 관측일이면 저장·알림. 반환: 변경 여부."""
+    if now_ms - state.get("macro_checked", 0) < MACRO_REFRESH_H * H_MS:
+        return False
+    state["macro_checked"] = now_ms
+    m = macro_snapshot(get_series)
+    old = state.get("macro") or {}
+    if m["date"] == old.get("date"):
+        return True
+    state["macro"] = m
+    if old:                                   # 첫 수집 때는 알림 없이 기록만
+        for msg in macro_alerts(m):
+            send(f"{msg}\n{macro_line(m)}")
+        if MACRO_FILTER and (old.get("tag") == "상승") != (m["tag"] == "상승"):
+            send(("⛔ [필터] 실질금리 상승 국면 진입 → FR·VS 롱 신규 진입 중단 (그림자 기록만)"
+                  if m["tag"] == "상승" else
+                  "✅ [필터] 실질금리 상승 국면 해제 → FR·VS 롱 신규 진입 재개")
+                 + f"\n{macro_line(m)}")
+    return True
 
 
 def fmt_t(ms):
@@ -195,8 +307,28 @@ def summary_line(s):
     return f"{s['n']}건 · 평균 {s['sum_bp'] / s['n']:+.1f}bp · 승률 {s['wins'] / s['n']:.0%} · 합계 {s['sum_bp'] / 100:+.1f}%p"
 
 
+def macro_block(state, now_ms):
+    """실질금리 '상승' 국면이면 롱 신규 진입 차단. 데이터 없거나 오래되면 차단 안 함."""
+    m = state.get("macro")
+    if not (MACRO_FILTER and m and m.get("tag") == "상승"):
+        return False
+    age = (datetime.fromtimestamp(now_ms / 1000, timezone.utc).date()
+           - datetime.strptime(m["date"], "%Y-%m-%d").date()).days
+    return age <= MACRO_STALE_DAYS
+
+
+def n_live(state):
+    return sum(1 for v in state["open"].values() if not v.get("shadow"))
+
+
+def entry_macro(state):
+    m = state.get("macro")
+    return (m["tag"], m["d_real"]) if m else ("?", None)
+
+
 def stat_key(pos):
-    return pos["strat"] if pos["strat"] == "FR" else f"VS_{'L' if pos['dir'] > 0 else 'S'}"
+    k = pos["strat"] if pos["strat"] == "FR" else f"VS_{'L' if pos['dir'] > 0 else 'S'}"
+    return k + "_차단" if pos.get("shadow") else k
 
 
 # ───────────────── 1회 실행 (의존성 주입 → 테스트 가능) ─────────────────
@@ -204,6 +336,10 @@ def run_once(state, now_ms, get_hist=funding_history, get_px=prices, get_bars=kl
              send=telegram, push_closed=None):
     changed = False
     rep = {"opened": [], "closed": [], "errors": []}
+    try:
+        changed = update_macro(state, now_ms, send=send) or changed
+    except Exception as e:
+        rep["errors"].append(f"매크로(FRED): {e}")
     px = get_px()
     hist_cache = {}
 
@@ -227,11 +363,14 @@ def run_once(state, now_ms, get_hist=funding_history, get_px=prices, get_bars=kl
                              "carry_bp": round(carry, 1), "net_bp": round(net, 1)})
             del state["open"][key]
             s = _st(state, stat_key(pos))
-            s["n"] += 1
-            s["sum_bp"] += net
-            s["wins"] += int(net > 0)
+            for ss in (s, _st(state, f"{stat_key(pos)}@{pos.get('macro', '?')}")):
+                ss["n"] += 1
+                ss["sum_bp"] += net
+                ss["wins"] += int(net > 0)
             changed = True
             rep["closed"].append(key)
+            if pos.get("shadow"):
+                continue
             side = "롱" if d > 0 else "숏"
             send(f"[{pos['strat']} {side} 청산] {sym} {net / 100:+.2f}%\n"
                  f"가격 {px_bp / 100:+.2f}% / 펀딩 {carry / 100:+.2f}% / 비용 −0.11%\n"
@@ -257,17 +396,29 @@ def run_once(state, now_ms, get_hist=funding_history, get_px=prices, get_bars=kl
                 continue
             past = [r for _, r in h[:-1]][-FR_LOOKBACK:]
             pct = mid_pct(past, r_new)
+            if not (pct <= FR_PCT and r_new < 0):
+                continue
+            tag, dr = entry_macro(state)
+            if macro_block(state, now_ms):          # 실질금리 상승 국면 → 그림자 기록만
+                skey = f"FRX:{sym}"
+                if skey not in state["open"]:
+                    state["open"][skey] = {"strat": "FR", "symbol": sym, "dir": 1, "entry_ms": now_ms,
+                                           "exit_ms": now_ms + FR_HOLD_MS, "entry_px": px[sym],
+                                           "funding": r_new, "macro": tag, "d_real": dr, "shadow": True}
+                    rep["opened"].append(skey)
+                continue
             key = f"FR:{sym}"
-            if not (pct <= FR_PCT and r_new < 0) or key in state["open"]:
+            if key in state["open"]:
                 continue
             state["open"][key] = {"strat": "FR", "symbol": sym, "dir": 1, "entry_ms": now_ms,
                                   "exit_ms": now_ms + FR_HOLD_MS, "entry_px": px[sym],
-                                  "funding": r_new, "pct": round(pct, 4)}
+                                  "funding": r_new, "pct": round(pct, 4), "macro": tag, "d_real": dr}
             rep["opened"].append(key)
             send(f"[FR 롱 진입] {sym}\n"
                  f"펀딩 {r_new * 100:.4f}% (최근 {len(past)}회 중 하위 {pct:.1%})\n"
                  f"기준가 {px[sym]} · 청산 예정 {fmt_t(now_ms + FR_HOLD_MS)} (48h)\n"
-                 f"보유 중 {len(state['open'])}개 · 페이퍼")
+                 f"실질금리 국면: {tag}{'' if dr is None else f' ({dr:+.0f}bp)'}\n"
+                 f"보유 중 {n_live(state)}개 · 페이퍼")
         except Exception as e:
             rep["errors"].append(f"FR {sym}: {e}")
 
@@ -288,16 +439,26 @@ def run_once(state, now_ms, get_hist=funding_history, get_px=prices, get_bars=kl
                         continue
                     if (d > 0 and not VS_LONG_ENABLE) or (d < 0 and not VS_SHORT_ENABLE):
                         continue
-                    key = f"VS:{sym}:{now_ms}"
                     chg = (bars[-1][4] / bars[-2][4] - 1) * 100
+                    tag, dr = entry_macro(state)
+                    if d > 0 and macro_block(state, now_ms):   # 실질금리 상승 국면 → 롱은 그림자만
+                        skey = f"VSX:{sym}:{now_ms}"
+                        state["open"][skey] = {"strat": "VS", "symbol": sym, "dir": d, "entry_ms": now_ms,
+                                               "exit_ms": now_ms + VS_HOLD_MS, "entry_px": px[sym],
+                                               "bar_chg": round(chg, 2), "macro": tag, "d_real": dr,
+                                               "shadow": True}
+                        rep["opened"].append(skey)
+                        continue
+                    key = f"VS:{sym}:{now_ms}"
                     state["open"][key] = {"strat": "VS", "symbol": sym, "dir": d, "entry_ms": now_ms,
                                           "exit_ms": now_ms + VS_HOLD_MS, "entry_px": px[sym],
-                                          "bar_chg": round(chg, 2)}
+                                          "bar_chg": round(chg, 2), "macro": tag, "d_real": dr}
                     rep["opened"].append(key)
                     send(f"[VS {'롱' if d > 0 else '숏'} 진입] {sym}\n"
                          f"1시간봉 {chg:+.2f}% · 거래량 폭발 (z≥3, 2×ATR 이상)\n"
                          f"기준가 {px[sym]} · 청산 예정 {fmt_t(now_ms + VS_HOLD_MS)} (12h)\n"
-                         f"보유 중 {len(state['open'])}개 · 페이퍼")
+                         f"실질금리 국면: {tag}{'' if dr is None else f' ({dr:+.0f}bp)'}\n"
+                         f"보유 중 {n_live(state)}개 · 페이퍼")
                 except Exception as e:
                     rep["errors"].append(f"VS {sym}: {e}")
 
@@ -318,7 +479,16 @@ def run_once(state, now_ms, get_hist=funding_history, get_px=prices, get_bars=kl
              f"FR 롱: {summary_line(S.get('FR'))}  (기대 {EXPECT['FR']})\n"
              f"VS 롱: {summary_line(S.get('VS_L'))}\n"
              f"VS 숏: {summary_line(S.get('VS_S'))}  (VS 기대 {EXPECT['VS']})\n"
-             f"보유 중 {len(state['open'])}개")
+             f"보유 중 {n_live(state)}개\n\n"
+             f"{macro_line(state.get('macro'))}\n"
+             f"실질금리 필터: {'ON' if MACRO_FILTER else 'OFF'}"
+             f"{' · 현재 롱 차단 중' if macro_block(state, now_ms) else ''}\n"
+             f"  차단된 FR (그림자): {summary_line(S.get('FR_차단'))}\n"
+             f"  차단된 VS롱 (그림자): {summary_line(S.get('VS_L_차단'))}\n"
+             f"  → 그림자 평균이 마이너스면 필터가 손실을 막아준 것\n"
+             f"실질금리 국면별 (11/22 이후 진입분 · 가설: 하락·보합 > 상승)\n"
+             + "\n".join(f"  {k} {t}: {summary_line(S.get(f'{k}@{t}'))}"
+                          for k in ("FR", "VS_L") for t in ("하락", "보합", "상승")))
     return changed, rep
 
 
@@ -435,8 +605,12 @@ def route_status():
         "VS 숏": summary_line(s["stats"].get("VS_S")),
         "보유": [{"전략": v["strat"], "코인": v["symbol"], "방향": "롱" if v["dir"] > 0 else "숏",
                 "진입": fmt_t(v["entry_ms"]), "청산예정": fmt_t(v["exit_ms"]), "진입가": v["entry_px"]}
-               for v in sorted(s["open"].values(), key=lambda x: x["exit_ms"])],
+               for v in sorted(s["open"].values(), key=lambda x: x["exit_ms"]) if not v.get("shadow")],
+        "필터 차단 FR(그림자)": summary_line(s["stats"].get("FR_차단")),
+        "필터 차단 VS롱(그림자)": summary_line(s["stats"].get("VS_L_차단")),
+        "롱 차단 중": macro_block(s, int(time.time() * 1000)),
         "신호": _switches(),
+        "실질금리": macro_line(s.get("macro")),
         "저장": "Upstash 저장 중" if _info["persist"] else "메모리 모드 (Upstash 불가)",
         "last_run": fmt_t(_info["last_run"]), "runs": _info["runs"], "last_error": _info["last_error"],
     })
@@ -456,6 +630,10 @@ def route_test():
         out["missing_symbols"] = [s for s in ALL_SYMBOLS if s not in px]
     except Exception as e:
         out["prices"] = f"실패: {e}"
+    try:
+        out["fred_real_yield"] = macro_line(macro_snapshot())
+    except Exception as e:
+        out["fred"] = f"실패: {e}"
     ok, res = r_cmd("EXISTS", STATE_KEY)
     out["upstash"] = "ok" if ok else f"실패: {str(res)[:200]}"
     out["upstash_db"] = "신호봇 전용(FR_)" if _env("FR_UPSTASH_REDIS_REST_URL") else "스크리너와 공용"
