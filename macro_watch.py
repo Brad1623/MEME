@@ -1,7 +1,7 @@
 """
 macro_watch.py — 매크로 지표 스캐너 + 텔레그램 알림 (정보용, 매매 필터 아님)
 
-지표: 실질금리(DFII10) · 기대인플레(T10YIE) · 명목금리(DGS10)
+지표: 실질·명목금리(미 재무부 10년) · 기대인플레(FRED T10YIE, 실패 시 명목−실질)
       달러(DXY) · 금 · 구리 · 구리/금 비율 · 순유동성(WALCL − TGA − RRP)
 
 동작
@@ -17,19 +17,21 @@ macro_watch.py — 매크로 지표 스캐너 + 텔레그램 알림 (정보용, 
 - (FR_)UPSTASH_REDIS_REST_URL / TOKEN  (funding_bot과 같은 DB)
 - (FR_)TELEGRAM_BOT_TOKEN / CHAT_ID  (send 함수를 넘기지 않을 때만 사용)
 
-빌드 2026-12-01c
+빌드 2026-12-01d
 """
 import csv
 import io
 import json
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutTimeout
 from datetime import datetime, timedelta, timezone
 
 import requests
 
-BUILD = "2026-12-01c"
+BUILD = "2026-12-01d"
 KST = timezone(timedelta(hours=9))
 UA = {"User-Agent": "Mozilla/5.0 (macro_watch)"}
 TIMEOUT = 8   # gunicorn 기본 타임아웃(30초) 안에 /macro/test가 끝나도록
@@ -77,24 +79,23 @@ def parse_fred_csv(text):
     return out
 
 
-FRED_UA = {"User-Agent": "signal-bot/1.0"}   # funding_bot과 같은 방식 (이 방식은 Render에서 동작 확인됨)
-FRED_TIMEOUT = 20
+FRED_UA = {"User-Agent": "signal-bot/1.0"}
+FRED_TIMEOUT = (5, 12)     # (연결, 읽기)
+DEADLINE = 50              # 수집 전체 상한(초). 넘으면 못 받은 지표만 빼고 진행
 
 
 def fetch_fred(series, keep=200):
-    """fredgraph CSV (funding_bot.fred_series와 같은 요청) → 1회 재시도 → API 키 있으면 API."""
-    errs = []
-    for _ in range(2):
-        try:
-            r = requests.get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}",
-                             headers=FRED_UA, timeout=FRED_TIMEOUT)
-            r.raise_for_status()
-            out = parse_fred_csv(r.text)
-            if out:
-                return out[-keep:]
-            errs.append("빈 응답")
-        except Exception as e:  # noqa: BLE001
-            errs.append(type(e).__name__ + ": " + str(e)[:80])
+    """fredgraph CSV 1회 → (API 키 있으면) API."""
+    try:
+        r = requests.get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}",
+                         headers=FRED_UA, timeout=FRED_TIMEOUT)
+        r.raise_for_status()
+        out = parse_fred_csv(r.text)
+        if out:
+            return out[-keep:]
+        err = "빈 응답"
+    except Exception as e:  # noqa: BLE001
+        err = type(e).__name__ + ": " + str(e)[:80]
     key = os.getenv("FRED_API_KEY")
     if key:
         start = (datetime.now(KST) - timedelta(days=keep + 120)).strftime("%Y-%m-%d")
@@ -103,7 +104,43 @@ def fetch_fred(series, keep=200):
                                  "observation_start": start}, timeout=FRED_TIMEOUT)
         r.raise_for_status()
         return [(o["date"], float(o["value"])) for o in r.json()["observations"] if o["value"] not in (".", "")]
-    raise RuntimeError(" / ".join(errs))
+    raise RuntimeError(err)
+
+
+# 미 재무부 공식 금리 (키 불필요) — 실질금리(TIPS 10년)·명목금리(10년)
+TSY_URL = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+           "daily-treasury-rates.csv/{y}/all?type={t}&field_tdr_date_value={y}&page&_format=csv")
+TSY_TYPE = {"real": "daily_treasury_real_yield_curve", "nom": "daily_treasury_yield_curve"}
+
+
+def parse_tsy_csv(text, col="10 yr"):
+    """재무부 CSV(최신→과거, MM/DD/YYYY) → [(YYYY-MM-DD, float)] 과거→최신."""
+    out = []
+    for row in csv.DictReader(io.StringIO(text.lstrip("\ufeff"))):
+        key = next((k for k in row if k and k.strip().lower() == col), None)
+        dkey = next((k for k in row if k and k.strip().lower() == "date"), None)
+        if not key or not dkey:
+            continue
+        try:
+            d = datetime.strptime(row[dkey].strip(), "%m/%d/%Y").strftime("%Y-%m-%d")
+            out.append((d, float(row[key])))
+        except (ValueError, TypeError):
+            continue
+    return sorted(set(out))
+
+
+def fetch_tsy(kind):
+    y = datetime.now(KST).year
+    rows = []
+    for yr in (y, y - 1):
+        r = requests.get(TSY_URL.format(y=yr, t=TSY_TYPE[kind]), headers=UA, timeout=(5, 12))
+        r.raise_for_status()
+        rows = parse_tsy_csv(r.text) + rows
+        if len(rows) > 30:
+            break
+    if len(rows) <= 21:
+        raise RuntimeError(f"재무부 {kind} 데이터 부족({len(rows)}행)")
+    return sorted(set(rows))
 
 
 def parse_yahoo(js):
@@ -247,38 +284,75 @@ def collect():
             return False
         return True
 
-    # 시장 3개는 동시에, FRED 6개는 한 번에 하나씩 (동시에 보내면 FRED가 막음)
-    fred_ids = [("real", "DFII10"), ("bei", "T10YIE"), ("nom", "DGS10"),
-                ("walcl", "WALCL"), ("tga", "WTREGEN"), ("rrp", "RRPONTSYD")]
-    ex = ThreadPoolExecutor(max_workers=3)
+    t0 = time.time()
+    left = lambda: max(0.5, DEADLINE - (time.time() - t0))  # noqa: E731
+    ex = ThreadPoolExecutor(max_workers=5)
     fut_m = {n: ex.submit(fetch_market, n) for n in MARKET}
-    fred = {}
-    for key, sid in fred_ids:
+    fut_t = {k: ex.submit(fetch_tsy, k) for k in ("real", "nom")}
+
+    # FRED는 한 줄로(동시 요청 금지) 별도 스레드에서. 상한 넘으면 남은 건 건너뜀
+    fred, fred_err = {}, {}
+    fred_ids = [("bei", "T10YIE"), ("walcl", "WALCL"), ("tga", "WTREGEN"), ("rrp", "RRPONTSYD")]
+
+    def chain():
+        for k, sid in fred_ids:
+            if time.time() - t0 > DEADLINE - 3:
+                fred_err[k] = "시간 초과로 건너뜀"
+                continue
+            try:
+                fred[k] = fetch_fred(sid)
+            except Exception as e:  # noqa: BLE001
+                fred_err[k] = str(e)[:160]
+
+    th = threading.Thread(target=chain, daemon=True, name="macro_fred")
+    th.start()
+
+    rates = {}
+    for k, f in fut_t.items():
         try:
-            fred[key] = fetch_fred(sid)
+            rates[k] = f.result(timeout=left())
+            snap["src"][k] = "treasury"
+        except FutTimeout:
+            err[k] = "재무부 시간 초과"
         except Exception as e:  # noqa: BLE001
-            err[key] = str(e)[:160]
-    ex.shutdown(wait=True)
+            err[k] = "재무부: " + str(e)[:140]
+    th.join(timeout=left())
+    got = dict(fred)
+    got.update(rates)
+    for k, _ in fred_ids:
+        if k not in got:
+            err[k] = fred_err.get(k, "FRED 시간 초과")
+    if "bei" in got:
+        snap["src"]["bei"] = "fred"
+    elif "real" in got and "nom" in got:      # FRED 실패 시 명목 − 실질로 계산
+        rm = dict(got["real"])
+        got["bei"] = [(d, val - rm[d]) for d, val in got["nom"] if d in rm]
+        snap["src"]["bei"] = "계산(명목−실질)"
+        err.pop("bei", None)
+    fred = got
 
     for key, mk in [("real", "real_bp"), ("bei", "bei_bp"), ("nom", "nom_bp")]:
-        s = fred.get(key)
-        if s and fresh(key, s):
-            v[key] = (s[-1][0], round(s[-1][1], 3))
-            c = change(s, 20)
+        ser = fred.get(key)
+        if ser and fresh(key, ser):
+            v[key] = (ser[-1][0], round(ser[-1][1], 3))
+            c = change(ser, 20)
             m[mk] = None if c is None else round(c * 100, 1)
 
     mk_series = {}
     for name in MARKET:
         try:
-            s, src = fut_m[name].result()
+            s, src = fut_m[name].result(timeout=left())
             snap["src"][name] = src
             if fresh(name, s):
                 mk_series[name] = s
                 v[name] = (s[-1][0], round(s[-1][1], 3))
                 c = change(s, 20, pct=True)
                 m[f"{name}_pct"] = None if c is None else round(c, 2)
+        except FutTimeout:
+            err[name] = "시간 초과"
         except Exception as e:  # noqa: BLE001
             err[name] = str(e)[:160]
+    ex.shutdown(wait=False)
 
     if "gold" in mk_series and "copper" in mk_series:
         cg = ratio_series(mk_series["copper"], mk_series["gold"])
