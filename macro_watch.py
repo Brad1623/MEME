@@ -17,7 +17,7 @@ macro_watch.py — 매크로 지표 스캐너 + 텔레그램 알림 (정보용, 
 - (FR_)UPSTASH_REDIS_REST_URL / TOKEN  (funding_bot과 같은 DB)
 - (FR_)TELEGRAM_BOT_TOKEN / CHAT_ID  (send 함수를 넘기지 않을 때만 사용)
 
-빌드 2026-12-01d
+빌드 2026-12-01e
 """
 import csv
 import io
@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-BUILD = "2026-12-01d"
+BUILD = "2026-12-01e"
 KST = timezone(timedelta(hours=9))
 UA = {"User-Agent": "Mozilla/5.0 (macro_watch)"}
 TIMEOUT = 8   # gunicorn 기본 타임아웃(30초) 안에 /macro/test가 끝나도록
@@ -52,7 +52,7 @@ T = {
 REGIME_DESC = {
     "유동성 확대형": "실질금리·달러 하락 + 경기 기대 유지 → 위험자산에 우호적",
     "침체 공포형": "실질금리 하락이지만 구리 약세/달러 강세 → 안전자산 쏠림, 위험자산 주의",
-    "긴축형": "실질금리 상승(물가 기대는 그대로) → 달러 강세, 금·성장주·코인 압박",
+    "긴축형": "실질금리 상승(물가 기대는 오르지 않음) → 달러 강세, 금·성장주·코인 압박",
     "인플레형": "기대인플레 상승, 실질금리 보합 → 금·구리 등 실물자산 우호",
     "혼합/보합": "뚜렷한 방향 없음",
 }
@@ -132,12 +132,14 @@ def parse_tsy_csv(text, col="10 yr"):
 def fetch_tsy(kind):
     y = datetime.now(KST).year
     rows = []
-    for yr in (y, y - 1):
-        r = requests.get(TSY_URL.format(y=yr, t=TSY_TYPE[kind]), headers=UA, timeout=(5, 12))
-        r.raise_for_status()
-        rows = parse_tsy_csv(r.text) + rows
-        if len(rows) > 30:
-            break
+    for yr in (y, y - 1):            # 1년 범위 계산용으로 2년치
+        try:
+            r = requests.get(TSY_URL.format(y=yr, t=TSY_TYPE[kind]), headers=UA, timeout=(5, 12))
+            r.raise_for_status()
+            rows = parse_tsy_csv(r.text) + rows
+        except Exception:  # noqa: BLE001
+            if yr == y:
+                raise
     if len(rows) <= 21:
         raise RuntimeError(f"재무부 {kind} 데이터 부족({len(rows)}행)")
     return sorted(set(rows))
@@ -229,7 +231,7 @@ def ratio_series(num, den):
 
 
 def net_liquidity(walcl, tga, rrp):
-    """WALCL(백만$) − TGA(십억$) − RRP(십억$) → 십억$, WALCL 주간 날짜 기준.
+    """WALCL(백만$) − TGA(백만$) − RRP(십억$) → 십억$, WALCL 주간 날짜 기준.
     TGA·RRP는 해당 날짜 이전 최신값을 사용."""
     def asof(series, d):
         v = None
@@ -245,7 +247,7 @@ def net_liquidity(walcl, tga, rrp):
         t, r = asof(tga, d), asof(rrp, d)
         if t is None or r is None:
             continue
-        out.append((d, w / 1000.0 - t - r))
+        out.append((d, w / 1000.0 - t / 1000.0 - r))
     return out
 
 
@@ -271,7 +273,8 @@ def classify(m):
 
 def collect():
     """모든 지표 수집. 실패·지연된 지표는 None + errors에 기록."""
-    snap = {"time": datetime.now(KST).strftime("%Y-%m-%d %H:%M"), "values": {}, "m": {}, "errors": {}, "src": {}}
+    snap = {"time": datetime.now(KST).strftime("%Y-%m-%d %H:%M"), "values": {}, "m": {}, "errors": {},
+            "src": {}, "range": {}}
     v, m, err = snap["values"], snap["m"], snap["errors"]
 
     def fresh(name, s):
@@ -335,6 +338,10 @@ def collect():
         ser = fred.get(key)
         if ser and fresh(key, ser):
             v[key] = (ser[-1][0], round(ser[-1][1], 3))
+            yr = ser[-252:]
+            if len(yr) > 100:
+                lo, hi = min(x for _, x in yr), max(x for _, x in yr)
+                snap.setdefault("range", {})[key] = (round(lo, 2), round(hi, 2))
             c = change(ser, 20)
             m[mk] = None if c is None else round(c * 100, 1)
 
@@ -464,39 +471,168 @@ def big_moves(st, m):
 
 
 # ───────────────────────── 메시지 ─────────────────────────
-def _fmt(x, unit, nd=1):
-    return "—" if x is None else f"{x:+.{nd}f}{unit}"
+def _arrow(x, th):
+    if x is None:
+        return "—"
+    return "▲" if x >= th else "▼" if x <= -th else ""
+
+
+def _d(date_str):
+    try:
+        return datetime.strptime(date_str, "%Y-%m-%d").strftime("%m/%d")
+    except (TypeError, ValueError):
+        return "?"
+
+
+WHAT = {
+    "real": "물가를 뺀 '진짜' 금리(10년 TIPS)",
+    "bei": "시장이 예상하는 앞으로 10년 평균 물가",
+    "nom": "10년 국채 금리 = 실질금리 + 기대인플레",
+    "dxy": "달러 가치. 강달러는 전 세계 돈줄을 조임",
+    "gold": "이자 없는 안전자산. 실질금리와 반대로 가는 경향",
+    "copper": "경기 체온계(Dr. Copper). 공장·건설·전력 수요",
+    "cu_au": "경기 기대(구리) ÷ 안전 선호(금)",
+    "liq": "연준 자산 − 재무부 계좌 − 역레포 = 시장에 풀린 돈",
+}
+
+
+def _now_txt(key, m):
+    r, b, n = m.get("real_bp"), m.get("bei_bp"), m.get("nom_bp")
+    x = {"real": r, "bei": b, "nom": n, "dxy": m.get("dxy_pct"), "gold": m.get("gold_pct"),
+         "copper": m.get("copper_pct"), "cu_au": m.get("cg_pct"), "liq": m.get("liq_b")}[key]
+    if x is None:
+        return "데이터 없음"
+    if key == "real":
+        return ("오르는 중 → 돈이 비싸짐, 코인·성장주에 역풍" if x >= 10 else
+                "내려가는 중 → 돈이 싸짐, 코인에 순풍(원인은 아래 지표로 확인)" if x <= -10 else "큰 변화 없음")
+    if key == "bei":
+        return ("물가 걱정 커지는 중 → 금·원자재에 우호적" if x >= 10 else
+                "물가 기대 하락 → 인플레보다 성장 둔화·긴축 걱정이 큼" if x <= -10 else "안정적")
+    if key == "nom":
+        if r is not None and b is not None:
+            comp = f"실질 {r:+.0f}bp, 기대인플레 {b:+.0f}bp"
+            if abs(x) < 10 and r >= 10 and b <= -10:
+                return f"겉은 보합, 속은 긴축 ({comp})"
+            return comp
+        return "상승" if x >= 10 else "하락" if x <= -10 else "보합"
+    if key == "dxy":
+        return ("강세 → 코인에 역풍" if x >= 1 else "약세 → 코인에 순풍" if x <= -1 else "보합")
+    if key == "gold":
+        if x <= -3:
+            return "약세 — 실질금리 상승에 눌림" if (r or 0) >= 10 else "약세"
+        return "강세 — 실질금리 하락 또는 불안 심리" if x >= 3 else "보합"
+    if key == "copper":
+        return ("강세 → 경기 기대 개선" if x >= 5 else "급락 → 경기 둔화 우려" if x <= -5 else "보합")
+    if key == "cu_au":
+        return ("상승 → 위험 선호(경기 낙관)" if x >= 3 else "하락 → 위험 회피(경기 비관)" if x <= -3 else "보합")
+    if key == "liq":
+        return ("증가 → 코인에 순풍" if x >= 100 else "감소 → 코인에 역풍" if x <= -100 else "큰 변화 없음")
+    return ""
+
+
+def winds(m):
+    """코인 관점 역풍/순풍 (실질금리·달러·구리/금·순유동성 4개)."""
+    head, tail = [], []
+    rules = [("real_bp", 10, "실질금리↑", "실질금리↓"), ("dxy_pct", 1.0, "강달러", "약달러"),
+             ("cg_pct", 3.0, None, None), ("liq_b", 100.0, "유동성↑", "유동성↓")]
+    for k, th, up, dn in rules:
+        x = m.get(k)
+        if x is None:
+            continue
+        if k == "cg_pct":
+            if x <= -th:
+                head.append("구리/금↓")
+            elif x >= th:
+                tail.append("구리/금↑")
+            continue
+        if k == "liq_b":
+            (tail if x >= th else head if x <= -th else []).append(up if x >= th else dn)
+            continue
+        if x >= th:
+            head.append(up)
+        elif x <= -th:
+            tail.append(dn)
+    return head, tail
 
 
 def brief_text(snap, st):
-    v, m = snap["values"], snap["m"]
-    val = lambda k, nd=2: "—" if k not in v else f"{v[k][1]:.{nd}f}"  # noqa: E731
+    v, m, rg = snap["values"], snap["m"], snap.get("range", {})
     reg = st.get("regime", snap["regime_raw"])
-    lines = [
-        f"🌐 매크로 브리핑 {snap['time'][5:10]}",
-        f"{REGIME_ICON.get(reg, '⚪')} 국면: {reg}",
-        f"   {REGIME_DESC.get(reg, '')}",
-    ]
+    day = "월화수목금토일"[datetime.strptime(snap["time"][:10], "%Y-%m-%d").weekday()]
+    L = [f"🌐 매크로 브리핑 {snap['time'][5:10].replace('-', '/')} ({day})",
+         f"{REGIME_ICON.get(reg, '⚪')} 국면: {reg}" + (f" ({st['regime_since'][5:].replace('-', '/')}부터)"
+                                                      if st.get("regime_since") else ""),
+         f"{REGIME_DESC.get(reg, '')}"]
     if st.get("pending"):
-        lines.append(f"   (전환 대기: {st['pending']} {st.get('pending_n', 0)}회)")
-    lines += [
-        "",
-        f"실질금리  {val('real', 3)}%  {_fmt(m.get('real_bp'), 'bp')}",
-        f"기대인플레 {val('bei')}%  {_fmt(m.get('bei_bp'), 'bp')}",
-        f"명목금리  {val('nom', 3)}%  {_fmt(m.get('nom_bp'), 'bp')}",
-        f"달러      {val('dxy')}  {_fmt(m.get('dxy_pct'), '%')}",
-        f"금        {val('gold', 0)}  {_fmt(m.get('gold_pct'), '%')}",
-        f"구리      {val('copper', 3)}  {_fmt(m.get('copper_pct'), '%')}",
-        f"구리/금   {val('cu_au', 3)}  {_fmt(m.get('cg_pct'), '%')}",
-        f"순유동성  {val('liq', 0)}B  {_fmt(m.get('liq_b'), 'B', 0)} (4주)",
-        "",
-        "변화: 금리 20영업일(bp) · 시장 20일(%) · 정보용, 매매 필터 아님",
-    ]
+        L.append(f"(전환 대기: {st['pending']} {st.get('pending_n', 0)}/2일)")
+
+    MK = {"real": ("real_bp", 10, "bp"), "bei": ("bei_bp", 10, "bp"), "nom": ("nom_bp", 10, "bp"),
+          "dxy": ("dxy_pct", 1.0, "%"), "gold": ("gold_pct", 3.0, "%"), "copper": ("copper_pct", 5.0, "%"),
+          "cu_au": ("cg_pct", 3.0, "%"), "liq": ("liq_b", 100.0, "억$(4주)")}
+    BIGK = {"dxy": T["big_dxy"], "cu_au": T["big_cg"], "liq": T["big_liq"]}
+
+    def item(key, label, val):
+        if key not in v:
+            L.append(f"{label} — 데이터 없음")
+            return
+        mk, th, unit = MK[key]
+        x = m.get(mk)
+        if x is None:
+            chg = ""
+        elif unit == "bp":
+            chg = f"{_arrow(x, th)}{abs(x):.0f}bp" if abs(x) >= th else f"{x:+.0f}bp"
+        elif key == "liq":
+            chg = f"{_arrow(x, th)}{abs(x) * 10:,.0f}{unit}" if abs(x) >= th else f"{x * 10:+,.0f}{unit}"
+        else:
+            chg = f"{_arrow(x, th)}{abs(x):.1f}%" if abs(x) >= th else f"{x:+.1f}%"
+        w = " ⚠️" if key in BIGK and x is not None and abs(x) >= BIGK[key] else ""
+        L.append(f"{label} {val}  {chg}{w}")
+        L.append(f" └ {WHAT[key]}")
+        L.append(f" └ 지금: {_now_txt(key, m)}")
+
+    r = m.get("real_bp")
+    rd = _d(v["real"][0]) if "real" in v else "?"
+    L += ["", f"━ 금리 ({rd} 종가 · 20영업일 변화)"]
+    item("real", "실질금리", f"{v['real'][1]:.2f}%" if "real" in v else "")
+    if "real" in rg and "real" in v:
+        lo, hi = rg["real"]
+        pos = 0 if hi == lo else (v["real"][1] - lo) / (hi - lo) * 100
+        top = 100 - pos
+        zone = "고점권" if top <= 20 else "저점권" if top >= 80 else "중간"
+        L.append(f" └ 1년 범위 {lo:.2f}~{hi:.2f}% · 위에서 {top:.0f}% 수준({zone})")
+    if r is not None and r >= 10:
+        L.append(" └ 신호봇 실질금리 필터 기준(+10bp) 이상 → 롱 신규 진입 차단 조건")
+    item("bei", "기대인플레", f"{v['bei'][1]:.2f}%" if "bei" in v else "")
+    item("nom", "명목금리", f"{v['nom'][1]:.2f}%" if "nom" in v else "")
+
+    md = _d(v["dxy"][0]) if "dxy" in v else "?"
+    L += ["", f"━ 달러·원자재 ({md} 기준 · 20일 변화)"]
+    item("dxy", "달러", f"{v['dxy'][1]:.2f}" if "dxy" in v else "")
+    item("gold", "금", f"{v['gold'][1]:,.0f}$" if "gold" in v else "")
+    item("copper", "구리", f"{v['copper'][1]:.2f}$" if "copper" in v else "")
+    item("cu_au", "구리/금", f"{v['cu_au'][1]:.2f}" if "cu_au" in v else "")
+
+    L += ["", "━ 유동성 (주간)"]
+    if "liq" in v:
+        item("liq", "순유동성", f"{v['liq'][1] / 1000:.2f}조$")
+    else:
+        L.append("순유동성 — 데이터 없음 (FRED 응답 없음)")
+
+    head, tail = winds(m)
+    L += ["", "━ 코인 관점"]
+    L.append(f"역풍 {len(head)} · 순풍 {len(tail)}"
+             + (f"  (역풍: {', '.join(head)})" if head else "") + (f"  (순풍: {', '.join(tail)})" if tail else ""))
+    if len(head) >= 3:
+        L.append("→ 매크로가 롱에 불리. 롱 신호는 크기를 줄이거나 관망")
+    elif len(tail) >= 3:
+        L.append("→ 매크로 순풍. 롱 신호에 우호적인 환경")
+    else:
+        L.append("→ 엇갈림. 매크로보다 개별 신호 위주로")
+    L += ["", "⚠️ = 큰 변화 기준 초과 · 정보용, 매매 필터 아님"]
     if snap["errors"]:
         k0 = next(iter(snap["errors"]))
-        lines.append("⚠️ 누락: " + ", ".join(snap["errors"].keys()))
-        lines.append(f"   ({k0}: {snap['errors'][k0][:70]})")
-    return "\n".join(lines)
+        L.append("누락: " + ", ".join(snap["errors"].keys()) + f" ({k0}: {snap['errors'][k0][:50]})")
+    return "\n".join(L)
 
 
 # ───────────────────────── 실행 ─────────────────────────
