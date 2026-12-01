@@ -17,7 +17,7 @@ macro_watch.py — 매크로 지표 스캐너 + 텔레그램 알림 (정보용, 
 - (FR_)UPSTASH_REDIS_REST_URL / TOKEN  (funding_bot과 같은 DB)
 - (FR_)TELEGRAM_BOT_TOKEN / CHAT_ID  (send 함수를 넘기지 않을 때만 사용)
 
-빌드 2026-12-01b
+빌드 2026-12-01c
 """
 import csv
 import io
@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-BUILD = "2026-12-01b"
+BUILD = "2026-12-01c"
 KST = timezone(timedelta(hours=9))
 UA = {"User-Agent": "Mozilla/5.0 (macro_watch)"}
 TIMEOUT = 8   # gunicorn 기본 타임아웃(30초) 안에 /macro/test가 끝나도록
@@ -77,25 +77,33 @@ def parse_fred_csv(text):
     return out
 
 
-def fetch_fred(series, days=200):
-    start = (datetime.now(KST) - timedelta(days=days)).strftime("%Y-%m-%d")
+FRED_UA = {"User-Agent": "signal-bot/1.0"}   # funding_bot과 같은 방식 (이 방식은 Render에서 동작 확인됨)
+FRED_TIMEOUT = 20
+
+
+def fetch_fred(series, keep=200):
+    """fredgraph CSV (funding_bot.fred_series와 같은 요청) → 1회 재시도 → API 키 있으면 API."""
+    errs = []
+    for _ in range(2):
+        try:
+            r = requests.get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}",
+                             headers=FRED_UA, timeout=FRED_TIMEOUT)
+            r.raise_for_status()
+            out = parse_fred_csv(r.text)
+            if out:
+                return out[-keep:]
+            errs.append("빈 응답")
+        except Exception as e:  # noqa: BLE001
+            errs.append(type(e).__name__ + ": " + str(e)[:80])
     key = os.getenv("FRED_API_KEY")
     if key:
-        r = requests.get(
-            "https://api.stlouisfed.org/fred/series/observations",
-            params={"series_id": series, "api_key": key, "file_type": "json", "observation_start": start},
-            timeout=TIMEOUT,
-        )
+        start = (datetime.now(KST) - timedelta(days=keep + 120)).strftime("%Y-%m-%d")
+        r = requests.get("https://api.stlouisfed.org/fred/series/observations",
+                         params={"series_id": series, "api_key": key, "file_type": "json",
+                                 "observation_start": start}, timeout=FRED_TIMEOUT)
         r.raise_for_status()
         return [(o["date"], float(o["value"])) for o in r.json()["observations"] if o["value"] not in (".", "")]
-    r = requests.get(
-        "https://fred.stlouisfed.org/graph/fredgraph.csv",
-        params={"id": series, "cosd": start},
-        headers=UA,
-        timeout=TIMEOUT,
-    )
-    r.raise_for_status()
-    return parse_fred_csv(r.text)
+    raise RuntimeError(" / ".join(errs))
 
 
 def parse_yahoo(js):
@@ -239,18 +247,18 @@ def collect():
             return False
         return True
 
-    # 9개 요청을 동시에 → 최악에도 약 16초 (야후 8초 + 스투크 8초)
+    # 시장 3개는 동시에, FRED 6개는 한 번에 하나씩 (동시에 보내면 FRED가 막음)
     fred_ids = [("real", "DFII10"), ("bei", "T10YIE"), ("nom", "DGS10"),
                 ("walcl", "WALCL"), ("tga", "WTREGEN"), ("rrp", "RRPONTSYD")]
-    with ThreadPoolExecutor(max_workers=9) as ex:
-        fut_f = {k: ex.submit(fetch_fred, sid) for k, sid in fred_ids}
-        fut_m = {n: ex.submit(fetch_market, n) for n in MARKET}
+    ex = ThreadPoolExecutor(max_workers=3)
+    fut_m = {n: ex.submit(fetch_market, n) for n in MARKET}
     fred = {}
-    for key, f in fut_f.items():
+    for key, sid in fred_ids:
         try:
-            fred[key] = f.result()
+            fred[key] = fetch_fred(sid)
         except Exception as e:  # noqa: BLE001
-            err[key] = str(e)[:120]
+            err[key] = str(e)[:160]
+    ex.shutdown(wait=True)
 
     for key, mk in [("real", "real_bp"), ("bei", "bei_bp"), ("nom", "nom_bp")]:
         s = fred.get(key)
@@ -411,7 +419,9 @@ def brief_text(snap, st):
         "변화: 금리 20영업일(bp) · 시장 20일(%) · 정보용, 매매 필터 아님",
     ]
     if snap["errors"]:
+        k0 = next(iter(snap["errors"]))
         lines.append("⚠️ 누락: " + ", ".join(snap["errors"].keys()))
+        lines.append(f"   ({k0}: {snap['errors'][k0][:70]})")
     return "\n".join(lines)
 
 
@@ -498,14 +508,36 @@ def register(app, send=None):
         key = os.getenv("MACRO_KEY")
         return not key or request.args.get("key") == key
 
+    _test = {"running": False, "at": None, "result": None}
+
+    def _do_test(do_send):
+        try:
+            snap = collect()
+            if do_send:
+                (send or default_send)(brief_text(snap, {"regime": snap["regime_raw"]}))
+            _test["result"] = {"빌드": BUILD, "점검 시각": snap["time"], "국면(원시)": snap["regime_raw"],
+                               "출처": snap["src"], "값": snap["values"], "변화": snap["m"],
+                               "오류": snap["errors"], "텔레그램 발송": do_send}
+        except Exception as e:  # noqa: BLE001
+            _test["result"] = {"빌드": BUILD, "점검 실패": str(e)[:300]}
+        finally:
+            _test["at"] = datetime.now(KST)
+            _test["running"] = False
+
     @app.route("/macro/test")
     def macro_test():
-        """수집만 점검. ?send=1이면 브리핑을 텔레그램으로 보냄(상태 변경 없음)."""
-        snap = collect()
-        if request.args.get("send") == "1" and _authed():
-            (send or default_send)(brief_text(snap, {"regime": snap["regime_raw"]}))
-        return jsonify({"빌드": BUILD, "국면(원시)": snap["regime_raw"], "출처": snap["src"],
-                        "값": snap["values"], "변화": snap["m"], "오류": snap["errors"]})
+        """수집 점검(백그라운드). 열면 점검 시작 → 30~60초 뒤 새로고침하면 결과.
+        ?send=1&key=…이면 결과 브리핑을 텔레그램으로도 보냄(상태 저장 안 함)."""
+        do_send = request.args.get("send") == "1" and _authed()
+        fresh_result = _test["at"] and (datetime.now(KST) - _test["at"]).total_seconds() < 120
+        if _test["running"]:
+            return jsonify({"상태": "점검 중… 30초 뒤 새로고침하세요", "빌드": BUILD})
+        if fresh_result and not do_send:
+            return jsonify(_test["result"])
+        _test["running"] = True
+        threading.Thread(target=_do_test, args=(do_send,), daemon=True, name="macro_test").start()
+        return jsonify({"상태": "점검 시작 — 30~60초 뒤 새로고침하면 결과가 나옵니다", "빌드": BUILD,
+                        "텔레그램 발송": do_send})
 
     @app.route("/macro/run")
     def macro_run():
