@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-이벤트 신호 봇 (페이퍼 트레이딩 기록 + 텔레그램 알림) — 빌드 2026-12-01a
+이벤트 신호 봇 (페이퍼 트레이딩 기록 + 텔레그램 알림) — 빌드 2026-12-02a
   FR  펀딩비 숏쏠림 롱      (횡보 쪽 · v5 변형 D)
   VS  거래량 폭발 추종       (추세 쪽 · 2026-10-22 사전등록 검증 A·B 합격)
 
@@ -25,8 +25,12 @@ VS  대상 VS_SYMBOLS 39개 (검증 A·B 코인 합집합)
     끄기: Render 환경변수 MACRO_FILTER=0
 매크로 스캐너 (2026-12-01 · macro_watch.py · 정보용 알림만, 진입 규칙과 무관)
     실질·명목금리, 기대인플레, 달러, 금, 구리, 구리/금, 순유동성 → 아침 브리핑·국면 전환·큰 변화 알림
-    매시 사이클 끝에 별도 스레드로 macro_watch.tick 호출 (실패해도 신호봇에 영향 없음)
+    신호봇 루프와 분리된 자체 스레드(10분마다 확인)에서 실행 → 서로 영향 없음
     끄기: Render 환경변수 MACRO_ALERT=0
+안정화 (2026-12-02a)
+    실질금리 데이터: FRED 응답 지연(무한 대기)으로 루프가 멈춘 문제 → 미 재무부 공식 데이터로 교체
+      (FRED DFII10·DGS10의 원천과 같은 숫자 · 기대인플레는 명목−실질) · 매크로 갱신 최대 60초 제한
+    루프 진행 단계를 /fr/status 'stage'에 표시 · 45분 넘게 한 단계에 멈추면 루프를 새로 띄움
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 구조 (MEME 앱 패턴)
@@ -38,6 +42,8 @@ VS  대상 VS_SYMBOLS 39개 (검증 A·B 코인 합집합)
 """
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutTimeout
 import os
 import threading
 import time
@@ -91,8 +97,8 @@ STATE_KEY, CLOSED_KEY = "fr:state", "fr:closed"
 
 fr_bp = Blueprint("funding_bot", __name__)
 _state = None
-_info = {"last_run": None, "last_error": None, "runs": 0, "started": False, "persist": True}
-_lock = threading.Lock()
+_info = {"last_run": None, "last_error": None, "runs": 0, "started": False, "persist": True,
+         "stage": "시작 전", "stage_since": None, "stalls": 0, "lock": threading.Lock()}
 
 
 # ───────────────── 인프라 ─────────────────
@@ -220,6 +226,36 @@ def fred_series(sid):
     return out
 
 
+def with_timeout(fn, sec, *args):
+    """fn을 별도 스레드에서 실행, sec초 넘으면 TimeoutError (멈춘 스레드는 버림)."""
+    ex = ThreadPoolExecutor(max_workers=1)
+    try:
+        return ex.submit(fn, *args).result(timeout=sec)
+    except FutTimeout:
+        raise TimeoutError(f"{sec}초 초과")
+    finally:
+        ex.shutdown(wait=False)
+
+
+_tsy_cache = {"t": 0, "real": None, "nom": None}
+
+
+def treasury_series(sid):
+    """FRED 대신 미 재무부 10년 금리. DFII10=실질, DGS10=명목, T10YIE=명목−실질."""
+    c = _tsy_cache
+    if time.time() - c["t"] > 600 or c["real"] is None:
+        c["real"], c["nom"] = macro_watch.fetch_tsy("real"), macro_watch.fetch_tsy("nom")
+        c["t"] = time.time()
+    if sid == "DFII10":
+        return c["real"]
+    if sid == "DGS10":
+        return c["nom"]
+    if sid == "T10YIE":
+        rm = dict(c["real"])
+        return [(d, round(v - rm[d], 4)) for d, v in c["nom"] if d in rm]
+    raise ValueError(sid)
+
+
 def macro_tag(d_real_bp):
     if d_real_bp is None:
         return "?"
@@ -235,7 +271,7 @@ def macro_cause(d_nom, d_be):
     return "혼합형 (명목·기대인플레 일부 동반↓) → 확인 필요"
 
 
-def macro_snapshot(get_series=fred_series):
+def macro_snapshot(get_series=treasury_series):
     ser = {k: dict(get_series(sid)) for k, sid in (("real", "DFII10"), ("nom", "DGS10"), ("be", "T10YIE"))}
     dates = sorted(set(ser["real"]) & set(ser["nom"]) & set(ser["be"]))
     if len(dates) < MACRO_N + 2:
@@ -274,12 +310,12 @@ def macro_alerts(m):
     return out
 
 
-def update_macro(state, now_ms, get_series=fred_series, send=telegram):
+def update_macro(state, now_ms, get_series=treasury_series, send=telegram):
     """하루 2회 FRED 확인. 새 관측일이면 저장·알림. 반환: 변경 여부."""
     if now_ms - state.get("macro_checked", 0) < MACRO_REFRESH_H * H_MS:
         return False
     state["macro_checked"] = now_ms
-    m = macro_snapshot(get_series)
+    m = with_timeout(macro_snapshot, 60, get_series)   # 데이터 출처가 멈춰도 최대 60초
     old = state.get("macro") or {}
     if m["date"] == old.get("date"):
         return True
@@ -345,7 +381,7 @@ def run_once(state, now_ms, get_hist=funding_history, get_px=prices, get_bars=kl
     try:
         changed = update_macro(state, now_ms, send=send) or changed
     except Exception as e:
-        rep["errors"].append(f"매크로(FRED): {e}")
+        rep["errors"].append(f"매크로(재무부): {e}")
     px = get_px()
     hist_cache = {}
 
@@ -543,28 +579,51 @@ def _sync():
     return True
 
 
-def _loop():
+_gen = {"n": 0}
+STALL_SEC = 45 * 60
+
+
+def _stage(name):
+    _info["stage"] = name
+    _info["stage_since"] = int(time.time() * 1000)
+
+
+def _loop(gen):
     global _state
     while True:
+        if gen != _gen["n"]:
+            print(f"[신호봇] 루프 {gen} 종료 (새 루프 {_gen['n']}로 교체됨)")
+            return
         try:
             now = datetime.now(timezone.utc)
             nxt = now.replace(minute=RUN_MINUTE, second=0, microsecond=0)
             if nxt <= now:
                 nxt += timedelta(hours=1)
+            _stage(f"대기 (다음 실행 {fmt_t(int(nxt.timestamp() * 1000))})")
             time.sleep(max(5, (nxt - now).total_seconds()))
-            with _lock:
+            if gen != _gen["n"]:
+                return
+            lock = _info["lock"]
+            with lock:
                 mem_note = None
                 if _state is None:
+                    _stage("Upstash 상태 읽기")
                     ok, val = r_cmd("GET", STATE_KEY)
                     _state = _parse(val) if ok else None
                     if _state is None:
                         _state = empty_state()
                         _info["persist"] = False
-                if not _info["persist"] and not _sync():
-                    mem_note = "Upstash 사용 불가 → 메모리 모드 (신호·알림 정상, 재시작 시 보유목록 초기화)"
+                if not _info["persist"]:
+                    _stage("Upstash 복구 시도")
+                    if not _sync():
+                        mem_note = "Upstash 사용 불가 → 메모리 모드 (신호·알림 정상, 재시작 시 보유목록 초기화)"
+                _stage("신호 확인 (run_once)")
                 changed, rep = run_once(_state, int(time.time() * 1000),
                                         push_closed=lambda rec: r_cmd("LPUSH", CLOSED_KEY, json.dumps(rec)))
+                if gen != _gen["n"]:
+                    return
                 if changed and _info["persist"]:
+                    _stage("Upstash 저장")
                     ok, err = r_cmd("SET", STATE_KEY, json.dumps(_state))
                     if not ok:
                         _info["persist"] = False      # 다음 시간에 병합 후 재시도
@@ -576,22 +635,39 @@ def _loop():
                 _info["last_error"] = "; ".join(rep["errors"])[:500] or None
                 if rep["opened"] or rep["closed"] or rep["errors"]:
                     print(f"[신호봇] {rep}")
-            # 매크로 스캐너: 별도 스레드 (느리거나 실패해도 신호봇 루프를 막지 않음)
-            threading.Thread(target=macro_watch.tick, args=(telegram,), daemon=True,
-                             name="macro_watch").start()
         except Exception:
             _info["last_error"] = traceback.format_exc()[-500:]
             print("[신호봇] loop error", _info["last_error"])
             time.sleep(60)
 
 
+def _spawn(reason):
+    _gen["n"] += 1
+    _info["lock"] = threading.Lock()      # 멈춘 루프가 쥔 잠금과 분리
+    t = threading.Thread(target=_loop, args=(_gen["n"],), daemon=True, name=f"signal_bot_{_gen['n']}")
+    t.start()
+    print(f"[신호봇] 루프 {_gen['n']} 시작 ({reason})")
+    return t
+
+
 def _watch():
     t = None
     while True:
-        if t is None or not t.is_alive():
-            t = threading.Thread(target=_loop, daemon=True, name="signal_bot")
-            t.start()
-            print("[신호봇] thread started")
+        try:
+            if t is None or not t.is_alive():
+                t = _spawn("최초 시작" if t is None else "스레드 종료 감지")
+            else:
+                since = _info.get("stage_since") or 0
+                stuck = (not str(_info.get("stage", "")).startswith("대기")
+                         and since and time.time() * 1000 - since > STALL_SEC * 1000)
+                if stuck:
+                    _info["stalls"] = _info.get("stalls", 0) + 1
+                    msg = f"'{_info.get('stage')}' 단계에서 {STALL_SEC // 60}분 넘게 멈춤"
+                    _info["last_error"] = f"루프 재시작: {msg}"
+                    telegram(f"⚠️ [신호봇] {msg} → 루프를 새로 띄웁니다")
+                    t = _spawn(msg)
+        except Exception as e:
+            print("[신호봇] watch error", e)
         time.sleep(60)
 
 
@@ -600,14 +676,23 @@ def start():
         return
     _info["started"] = True
     threading.Thread(target=_watch, daemon=True, name="signal_bot_watch").start()
+    macro_watch.start(telegram)       # 매크로 브리핑은 별도 스레드 (신호봇 루프와 독립)
 
 
 # ───────────────── 라우트 (메모리만 · Upstash 안 씀) ─────────────────
+def _status_info():
+    d = {k: v for k, v in _info.items() if k != "lock"}
+    d["stage_since"] = fmt_t(d.get("stage_since"))
+    d["last_run"] = fmt_t(d.get("last_run"))
+    d["루프"] = _gen["n"]
+    return d
+
+
 @fr_bp.route("/fr/status")
 def route_status():
     s = _state
     if s is None:
-        return jsonify({"state": "아직 로드 전 (다음 매시 03분에 로드)", **_info})
+        return jsonify({"state": "아직 로드 전 (다음 매시 03분에 로드)", **_status_info()})
     return jsonify({
         "FR 롱": summary_line(s["stats"].get("FR")),
         "VS 롱": summary_line(s["stats"].get("VS_L")),
@@ -622,6 +707,7 @@ def route_status():
         "실질금리": macro_line(s.get("macro")),
         "저장": "Upstash 저장 중" if _info["persist"] else "메모리 모드 (Upstash 불가)",
         "last_run": fmt_t(_info["last_run"]), "runs": _info["runs"], "last_error": _info["last_error"],
+        **{k: v for k, v in _status_info().items() if k in ("stage", "stage_since", "stalls", "루프")},
     })
 
 
@@ -640,9 +726,9 @@ def route_test():
     except Exception as e:
         out["prices"] = f"실패: {e}"
     try:
-        out["fred_real_yield"] = macro_line(macro_snapshot())
+        out["real_yield(재무부)"] = macro_line(with_timeout(macro_snapshot, 20))
     except Exception as e:
-        out["fred"] = f"실패: {e}"
+        out["real_yield"] = f"실패: {e}"
     ok, res = r_cmd("EXISTS", STATE_KEY)
     out["upstash"] = "ok" if ok else f"실패: {str(res)[:200]}"
     out["upstash_db"] = "신호봇 전용(FR_)" if _env("FR_UPSTASH_REDIS_REST_URL") else "스크리너와 공용"

@@ -5,7 +5,7 @@ macro_watch.py — 매크로 지표 스캐너 + 텔레그램 알림 (정보용, 
       달러(DXY) · 금 · 구리 · 구리/금 비율 · 순유동성(WALCL − TGA − RRP)
 
 동작
-- funding_bot 매시 사이클에서 tick(send) 호출 → KST MACRO_HOUR(기본 8시)에 하루 1회만 실제 실행
+- start(send): 자체 스레드가 10분마다 tick → KST MACRO_HOUR(기본 8시) 이후 하루 1회 실행
 - 아침 브리핑 1통 + 국면 전환(2회 연속 확인) + 큰 변화(진입 시 1회, 절반 이하로 돌아오면 재무장)
 - 상태는 Upstash 키 macro:state 1개, 하루 1회만 저장 (실패 시 메모리)
 
@@ -17,7 +17,7 @@ macro_watch.py — 매크로 지표 스캐너 + 텔레그램 알림 (정보용, 
 - (FR_)UPSTASH_REDIS_REST_URL / TOKEN  (funding_bot과 같은 DB)
 - (FR_)TELEGRAM_BOT_TOKEN / CHAT_ID  (send 함수를 넘기지 않을 때만 사용)
 
-빌드 2026-12-01e
+빌드 2026-12-02a
 """
 import csv
 import io
@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-BUILD = "2026-12-01e"
+BUILD = "2026-12-02a"
 KST = timezone(timedelta(hours=9))
 UA = {"User-Agent": "Mozilla/5.0 (macro_watch)"}
 TIMEOUT = 8   # gunicorn 기본 타임아웃(30초) 안에 /macro/test가 끝나도록
@@ -696,6 +696,29 @@ def tick(send=None, now=None):
         _run_lock.release()
 
 
+_sched = {"started": False, "last_tick": None}
+
+
+def start(send=None, every=600):
+    """신호봇과 독립된 스케줄러 스레드. 10분마다 tick (하루 1회 가드는 run 안에서)."""
+    if _sched["started"]:
+        return
+    _sched["started"] = True
+
+    def loop():
+        time.sleep(30)
+        while True:
+            _sched["last_tick"] = datetime.now(KST).strftime("%m/%d %H:%M")
+            try:
+                tick(send)
+            except Exception as e:  # noqa: BLE001
+                print(f"[macro] tick 오류: {e}")
+            time.sleep(every)
+
+    threading.Thread(target=loop, daemon=True, name="macro_sched").start()
+    print("[macro] 스케줄러 시작")
+
+
 # ───────────────────────── Flask 라우트 ─────────────────────────
 def register(app, send=None):
     from flask import jsonify, request
@@ -710,7 +733,7 @@ def register(app, send=None):
             "국면": st.get("regime"), "국면 시작": st.get("regime_since"),
             "전환 대기": st.get("pending"), "대기 횟수": st.get("pending_n", 0),
             "큰 변화 상태": st.get("flags", {}),
-            "마지막 실행": st.get("last_run"), "마지막 값": st.get("last"),
+            "마지막 실행": st.get("last_run"), "스케줄러": _sched, "마지막 값": st.get("last"),
             "기준값": T,
         })
 
@@ -754,6 +777,8 @@ def register(app, send=None):
         """수동 실행. ?force=1이면 오늘 이미 돌았어도 다시 실행. MACRO_KEY 설정 시 ?key= 필요."""
         if not _authed():
             return jsonify({"error": "key 필요"}), 403
-        return jsonify(run(send, force=request.args.get("force") == "1"))
+        force = request.args.get("force") == "1"
+        threading.Thread(target=lambda: run(send, force=force), daemon=True, name="macro_run").start()
+        return jsonify({"상태": "실행 시작 — 1분 안에 텔레그램 확인", "force": force})
 
     return app
