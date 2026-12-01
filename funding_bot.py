@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-이벤트 신호 봇 (페이퍼 트레이딩 기록 + 텔레그램 알림) — 빌드 2026-11-22g
+이벤트 신호 봇 (페이퍼 트레이딩 기록 + 텔레그램 알림) — 빌드 2026-12-01a
   FR  펀딩비 숏쏠림 롱      (횡보 쪽 · v5 변형 D)
   VS  거래량 폭발 추종       (추세 쪽 · 2026-10-22 사전등록 검증 A·B 합격)
 
@@ -23,6 +23,10 @@ VS  대상 VS_SYMBOLS 39개 (검증 A·B 코인 합집합)
     실질금리 '상승' 국면(20영업일 ≥ +10bp)에는 FR 롱·VS 롱 신규 진입 중단
     차단된 신호도 '그림자 기록'으로 손익을 계속 집계 → 필터가 실제로 도움이 됐는지 사후 비교
     끄기: Render 환경변수 MACRO_FILTER=0
+매크로 스캐너 (2026-12-01 · macro_watch.py · 정보용 알림만, 진입 규칙과 무관)
+    실질·명목금리, 기대인플레, 달러, 금, 구리, 구리/금, 순유동성 → 아침 브리핑·국면 전환·큰 변화 알림
+    매시 사이클 끝에 별도 스레드로 macro_watch.tick 호출 (실패해도 신호봇에 영향 없음)
+    끄기: Render 환경변수 MACRO_ALERT=0
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 구조 (MEME 앱 패턴)
@@ -42,6 +46,8 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 from flask import Blueprint, jsonify
+
+import macro_watch
 
 # ───────────────── 고정 규칙 ─────────────────
 FR_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "BNBUSDT", "ADAUSDT", "LINKUSDT",
@@ -570,6 +576,9 @@ def _loop():
                 _info["last_error"] = "; ".join(rep["errors"])[:500] or None
                 if rep["opened"] or rep["closed"] or rep["errors"]:
                     print(f"[신호봇] {rep}")
+            # 매크로 스캐너: 별도 스레드 (느리거나 실패해도 신호봇 루프를 막지 않음)
+            threading.Thread(target=macro_watch.tick, args=(telegram,), daemon=True,
+                             name="macro_watch").start()
         except Exception:
             _info["last_error"] = traceback.format_exc()[-500:]
             print("[신호봇] loop error", _info["last_error"])

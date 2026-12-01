@@ -1,0 +1,517 @@
+"""
+macro_watch.py — 매크로 지표 스캐너 + 텔레그램 알림 (정보용, 매매 필터 아님)
+
+지표: 실질금리(DFII10) · 기대인플레(T10YIE) · 명목금리(DGS10)
+      달러(DXY) · 금 · 구리 · 구리/금 비율 · 순유동성(WALCL − TGA − RRP)
+
+동작
+- funding_bot 매시 사이클에서 tick(send) 호출 → KST MACRO_HOUR(기본 8시)에 하루 1회만 실제 실행
+- 아침 브리핑 1통 + 국면 전환(2회 연속 확인) + 큰 변화(진입 시 1회, 절반 이하로 돌아오면 재무장)
+- 상태는 Upstash 키 macro:state 1개, 하루 1회만 저장 (실패 시 메모리)
+
+환경변수
+- MACRO_ALERT=0          끄기
+- MACRO_HOUR=8           실행 시각(KST)
+- MACRO_CONFIRM=2        국면 전환 확인 횟수(일)
+- FRED_API_KEY           선택. 없으면 fredgraph CSV 사용
+- (FR_)UPSTASH_REDIS_REST_URL / TOKEN  (funding_bot과 같은 DB)
+- (FR_)TELEGRAM_BOT_TOKEN / CHAT_ID  (send 함수를 넘기지 않을 때만 사용)
+
+빌드 2026-12-01b
+"""
+import csv
+import io
+import json
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+
+import requests
+
+BUILD = "2026-12-01b"
+KST = timezone(timedelta(hours=9))
+UA = {"User-Agent": "Mozilla/5.0 (macro_watch)"}
+TIMEOUT = 8   # gunicorn 기본 타임아웃(30초) 안에 /macro/test가 끝나도록
+STATE_KEY = "macro:state"
+STALE_DAYS = 7
+
+# ── 기준값 (검증한 값이 아니라 초기값. 결과를 보고 자주 바꾸지 말 것) ──
+T = {
+    "real_bp": 10,      # 실질금리 20영업일 변화
+    "bei_bp": 10,       # 기대인플레 20영업일 변화
+    "dxy_pct": 1.0,     # 국면 판별용 달러 변화
+    "cg_pct": 3.0,      # 국면 판별용 구리/금 변화
+    "big_dxy": 2.0,     # 큰 변화 알림: 달러 20일
+    "big_cg": 5.0,      # 큰 변화 알림: 구리/금 20일
+    "big_liq": 200.0,   # 큰 변화 알림: 순유동성 4주 ($B)
+}
+
+REGIME_DESC = {
+    "유동성 확대형": "실질금리·달러 하락 + 경기 기대 유지 → 위험자산에 우호적",
+    "침체 공포형": "실질금리 하락이지만 구리 약세/달러 강세 → 안전자산 쏠림, 위험자산 주의",
+    "긴축형": "실질금리 상승(물가 기대는 그대로) → 달러 강세, 금·성장주·코인 압박",
+    "인플레형": "기대인플레 상승, 실질금리 보합 → 금·구리 등 실물자산 우호",
+    "혼합/보합": "뚜렷한 방향 없음",
+}
+REGIME_ICON = {"유동성 확대형": "🟢", "침체 공포형": "🟠", "긴축형": "🔴", "인플레형": "🟡", "혼합/보합": "⚪"}
+
+_mem = {"state": None}
+_lock = threading.Lock()
+_run_lock = threading.Lock()   # tick 중복 실행 방지
+
+
+# ───────────────────────── 데이터 수집 ─────────────────────────
+def parse_fred_csv(text):
+    """fredgraph CSV → [(date, float)] (결측 '.' 제외)"""
+    out = []
+    rdr = csv.reader(io.StringIO(text))
+    next(rdr, None)
+    for row in rdr:
+        if len(row) < 2 or row[1] in (".", ""):
+            continue
+        try:
+            out.append((row[0], float(row[1])))
+        except ValueError:
+            continue
+    return out
+
+
+def fetch_fred(series, days=200):
+    start = (datetime.now(KST) - timedelta(days=days)).strftime("%Y-%m-%d")
+    key = os.getenv("FRED_API_KEY")
+    if key:
+        r = requests.get(
+            "https://api.stlouisfed.org/fred/series/observations",
+            params={"series_id": series, "api_key": key, "file_type": "json", "observation_start": start},
+            timeout=TIMEOUT,
+        )
+        r.raise_for_status()
+        return [(o["date"], float(o["value"])) for o in r.json()["observations"] if o["value"] not in (".", "")]
+    r = requests.get(
+        "https://fred.stlouisfed.org/graph/fredgraph.csv",
+        params={"id": series, "cosd": start},
+        headers=UA,
+        timeout=TIMEOUT,
+    )
+    r.raise_for_status()
+    return parse_fred_csv(r.text)
+
+
+def parse_yahoo(js):
+    res = js["chart"]["result"][0]
+    ts = res["timestamp"]
+    cl = res["indicators"]["quote"][0]["close"]
+    out = []
+    for t, c in zip(ts, cl):
+        if c is None:
+            continue
+        d = datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d")
+        if out and out[-1][0] == d:
+            out[-1] = (d, float(c))
+        else:
+            out.append((d, float(c)))
+    return out
+
+
+def parse_stooq(text):
+    out = []
+    rdr = csv.DictReader(io.StringIO(text))
+    for row in rdr:
+        try:
+            out.append((row["Date"], float(row["Close"])))
+        except (KeyError, ValueError):
+            continue
+    return out
+
+
+MARKET = {  # 이름: (야후 심볼, 스투크 심볼)
+    "dxy": ("DX-Y.NYB", "dx.f"),
+    "gold": ("GC=F", "gc.f"),
+    "copper": ("HG=F", "hg.f"),
+}
+
+
+def fetch_market(name):
+    """야후 → 실패하면 스투크. (series, source) 반환"""
+    ysym, ssym = MARKET[name]
+    errs = []
+    try:
+        r = requests.get(
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{ysym}",
+            params={"range": "6mo", "interval": "1d"},
+            headers=UA,
+            timeout=TIMEOUT,
+        )
+        r.raise_for_status()
+        s = parse_yahoo(r.json())
+        if len(s) > 25:
+            return s, "yahoo"
+        errs.append("yahoo: 데이터 부족")
+    except Exception as e:  # noqa: BLE001
+        errs.append(f"yahoo: {e}")
+    try:
+        r = requests.get(f"https://stooq.com/q/d/l/?s={ssym}&i=d", headers=UA, timeout=TIMEOUT)
+        r.raise_for_status()
+        s = parse_stooq(r.text)[-140:]
+        if len(s) > 25:
+            return s, "stooq"
+        errs.append("stooq: 데이터 부족")
+    except Exception as e:  # noqa: BLE001
+        errs.append(f"stooq: {e}")
+    raise RuntimeError(" / ".join(errs))
+
+
+# ───────────────────────── 계산 ─────────────────────────
+def _days_old(date_str, today=None):
+    today = today or datetime.now(KST).date()
+    return (today - datetime.strptime(date_str, "%Y-%m-%d").date()).days
+
+
+def change(series, n=20, pct=False):
+    """마지막 값과 n개 전 값의 차이. pct면 %, 아니면 원 단위."""
+    if len(series) <= n:
+        return None
+    a, b = series[-n - 1][1], series[-1][1]
+    if pct:
+        return (b / a - 1) * 100 if a else None
+    return b - a
+
+
+def ratio_series(num, den):
+    dm = dict(den)
+    return [(d, v / dm[d]) for d, v in num if d in dm and dm[d]]
+
+
+def net_liquidity(walcl, tga, rrp):
+    """WALCL(백만$) − TGA(십억$) − RRP(십억$) → 십억$, WALCL 주간 날짜 기준.
+    TGA·RRP는 해당 날짜 이전 최신값을 사용."""
+    def asof(series, d):
+        v = None
+        for sd, sv in series:
+            if sd <= d:
+                v = sv
+            else:
+                break
+        return v
+
+    out = []
+    for d, w in walcl:
+        t, r = asof(tga, d), asof(rrp, d)
+        if t is None or r is None:
+            continue
+        out.append((d, w / 1000.0 - t - r))
+    return out
+
+
+def classify(m):
+    """m: real_bp, bei_bp, dxy_pct, cg_pct, gold_pct, copper_pct, liq_b (None 허용)"""
+    g = lambda k: m.get(k)  # noqa: E731
+    r, b, d, cg, liq = g("real_bp"), g("bei_bp"), g("dxy_pct"), g("cg_pct"), g("liq_b")
+    if r is None:
+        return "혼합/보합"
+    if r <= -T["real_bp"]:
+        if d is not None and d <= -T["dxy_pct"] and ((cg is not None and cg >= 0) or (liq is not None and liq > 0)):
+            return "유동성 확대형"
+        if (cg is not None and cg <= -T["cg_pct"]) or (d is not None and d >= T["dxy_pct"] and b is not None and b <= -T["bei_bp"]):
+            return "침체 공포형"
+        return "혼합/보합"
+    if r >= T["real_bp"] and (b is None or b < T["bei_bp"]):
+        return "긴축형"
+    if b is not None and b >= T["bei_bp"] and r < T["real_bp"]:
+        if (g("gold_pct") or 0) > 0 or (g("copper_pct") or 0) > 0:
+            return "인플레형"
+    return "혼합/보합"
+
+
+def collect():
+    """모든 지표 수집. 실패·지연된 지표는 None + errors에 기록."""
+    snap = {"time": datetime.now(KST).strftime("%Y-%m-%d %H:%M"), "values": {}, "m": {}, "errors": {}, "src": {}}
+    v, m, err = snap["values"], snap["m"], snap["errors"]
+
+    def fresh(name, s):
+        if not s:
+            err[name] = "데이터 없음"
+            return False
+        age = _days_old(s[-1][0])
+        if age > STALE_DAYS and name not in ("walcl",):
+            err[name] = f"{age}일 지연"
+            return False
+        return True
+
+    # 9개 요청을 동시에 → 최악에도 약 16초 (야후 8초 + 스투크 8초)
+    fred_ids = [("real", "DFII10"), ("bei", "T10YIE"), ("nom", "DGS10"),
+                ("walcl", "WALCL"), ("tga", "WTREGEN"), ("rrp", "RRPONTSYD")]
+    with ThreadPoolExecutor(max_workers=9) as ex:
+        fut_f = {k: ex.submit(fetch_fred, sid) for k, sid in fred_ids}
+        fut_m = {n: ex.submit(fetch_market, n) for n in MARKET}
+    fred = {}
+    for key, f in fut_f.items():
+        try:
+            fred[key] = f.result()
+        except Exception as e:  # noqa: BLE001
+            err[key] = str(e)[:120]
+
+    for key, mk in [("real", "real_bp"), ("bei", "bei_bp"), ("nom", "nom_bp")]:
+        s = fred.get(key)
+        if s and fresh(key, s):
+            v[key] = (s[-1][0], round(s[-1][1], 3))
+            c = change(s, 20)
+            m[mk] = None if c is None else round(c * 100, 1)
+
+    mk_series = {}
+    for name in MARKET:
+        try:
+            s, src = fut_m[name].result()
+            snap["src"][name] = src
+            if fresh(name, s):
+                mk_series[name] = s
+                v[name] = (s[-1][0], round(s[-1][1], 3))
+                c = change(s, 20, pct=True)
+                m[f"{name}_pct"] = None if c is None else round(c, 2)
+        except Exception as e:  # noqa: BLE001
+            err[name] = str(e)[:160]
+
+    if "gold" in mk_series and "copper" in mk_series:
+        cg = ratio_series(mk_series["copper"], mk_series["gold"])
+        if len(cg) > 20:
+            v["cu_au"] = (cg[-1][0], round(cg[-1][1] * 1000, 4))  # 구리($/lb)/금($/oz) ×1000
+            m["cg_pct"] = round(change(cg, 20, pct=True), 2)
+
+    if all(k in fred for k in ("walcl", "tga", "rrp")):
+        nl = net_liquidity(fred["walcl"], fred["tga"], fred["rrp"])
+        if len(nl) > 4 and _days_old(nl[-1][0]) <= 14:
+            v["liq"] = (nl[-1][0], round(nl[-1][1], 1))
+            m["liq_b"] = round(change(nl, 4), 1)
+        else:
+            err["liq"] = "순유동성 계산 불가/지연"
+
+    snap["regime_raw"] = classify(m)
+    return snap
+
+
+# ───────────────────────── 상태 저장 ─────────────────────────
+def _redis():
+    url = os.getenv("FR_UPSTASH_REDIS_REST_URL") or os.getenv("UPSTASH_REDIS_REST_URL")
+    tok = os.getenv("FR_UPSTASH_REDIS_REST_TOKEN") or os.getenv("UPSTASH_REDIS_REST_TOKEN")
+    return (url.rstrip("/"), tok) if url and tok else None
+
+
+def load_state():
+    with _lock:
+        if _mem["state"] is not None:
+            return _mem["state"]
+        st, mode = None, "메모리"
+        rc = _redis()
+        if rc:
+            try:
+                r = requests.post(rc[0], json=["GET", STATE_KEY], headers={"Authorization": f"Bearer {rc[1]}"}, timeout=10)
+                res = r.json().get("result")
+                st = json.loads(res) if res else None
+                mode = "Upstash"
+            except Exception:  # noqa: BLE001
+                pass
+        st = st or {}
+        st.setdefault("flags", {})
+        st["_mode"] = mode
+        _mem["state"] = st
+        return st
+
+
+def save_state(st):
+    with _lock:
+        _mem["state"] = st
+        rc = _redis()
+        if not rc:
+            st["_mode"] = "메모리"
+            return
+        try:
+            body = {k: v for k, v in st.items() if not k.startswith("_")}
+            r = requests.post(rc[0], json=["SET", STATE_KEY, json.dumps(body, ensure_ascii=False)],
+                              headers={"Authorization": f"Bearer {rc[1]}"}, timeout=10)
+            st["_mode"] = "Upstash" if r.ok else "메모리"
+        except Exception:  # noqa: BLE001
+            st["_mode"] = "메모리"
+
+
+# ───────────────────────── 알림 판단 ─────────────────────────
+def update_regime(st, raw, confirm=None):
+    """2회 연속 같은 국면이 나와야 확정. 확정 전환이면 (이전, 새) 반환."""
+    confirm = confirm or int(os.getenv("MACRO_CONFIRM", "2"))
+    cur = st.get("regime")
+    if cur is None:
+        st["regime"], st["pending"], st["pending_n"] = raw, None, 0
+        return None
+    if raw == cur:
+        st["pending"], st["pending_n"] = None, 0
+        return None
+    if st.get("pending") == raw:
+        st["pending_n"] = st.get("pending_n", 0) + 1
+    else:
+        st["pending"], st["pending_n"] = raw, 1
+    if st["pending_n"] >= confirm:
+        st["regime"], st["pending"], st["pending_n"] = raw, None, 0
+        st["regime_since"] = datetime.now(KST).strftime("%Y-%m-%d")
+        return (cur, raw)
+    return None
+
+
+BIG = [  # (지표키, 기준키, 이름, 단위)
+    ("dxy_pct", "big_dxy", "달러(DXY) 20일", "%"),
+    ("cg_pct", "big_cg", "구리/금 비율 20일", "%"),
+    ("liq_b", "big_liq", "순유동성 4주", "$B"),
+]
+
+
+def big_moves(st, m):
+    """기준 진입 시 1회 알림, 기준의 절반 안으로 돌아오면 재무장."""
+    msgs, flags = [], st.setdefault("flags", {})
+    for key, tk, name, unit in BIG:
+        x, th = m.get(key), T[tk]
+        if x is None:
+            continue
+        prev = flags.get(key, 0)  # 1 상방 / -1 하방 / 0 중립
+        now = 1 if x >= th else -1 if x <= -th else prev
+        if prev != 0 and abs(x) < th / 2:
+            now = 0
+        if now != 0 and now != prev:
+            arrow = "🔺" if now > 0 else "🔻"
+            msgs.append(f"{arrow} {name} {x:+.1f}{unit} (기준 ±{th:g}{unit})")
+        flags[key] = now
+    return msgs
+
+
+# ───────────────────────── 메시지 ─────────────────────────
+def _fmt(x, unit, nd=1):
+    return "—" if x is None else f"{x:+.{nd}f}{unit}"
+
+
+def brief_text(snap, st):
+    v, m = snap["values"], snap["m"]
+    val = lambda k, nd=2: "—" if k not in v else f"{v[k][1]:.{nd}f}"  # noqa: E731
+    reg = st.get("regime", snap["regime_raw"])
+    lines = [
+        f"🌐 매크로 브리핑 {snap['time'][5:10]}",
+        f"{REGIME_ICON.get(reg, '⚪')} 국면: {reg}",
+        f"   {REGIME_DESC.get(reg, '')}",
+    ]
+    if st.get("pending"):
+        lines.append(f"   (전환 대기: {st['pending']} {st.get('pending_n', 0)}회)")
+    lines += [
+        "",
+        f"실질금리  {val('real', 3)}%  {_fmt(m.get('real_bp'), 'bp')}",
+        f"기대인플레 {val('bei')}%  {_fmt(m.get('bei_bp'), 'bp')}",
+        f"명목금리  {val('nom', 3)}%  {_fmt(m.get('nom_bp'), 'bp')}",
+        f"달러      {val('dxy')}  {_fmt(m.get('dxy_pct'), '%')}",
+        f"금        {val('gold', 0)}  {_fmt(m.get('gold_pct'), '%')}",
+        f"구리      {val('copper', 3)}  {_fmt(m.get('copper_pct'), '%')}",
+        f"구리/금   {val('cu_au', 3)}  {_fmt(m.get('cg_pct'), '%')}",
+        f"순유동성  {val('liq', 0)}B  {_fmt(m.get('liq_b'), 'B', 0)} (4주)",
+        "",
+        "변화: 금리 20영업일(bp) · 시장 20일(%) · 정보용, 매매 필터 아님",
+    ]
+    if snap["errors"]:
+        lines.append("⚠️ 누락: " + ", ".join(snap["errors"].keys()))
+    return "\n".join(lines)
+
+
+# ───────────────────────── 실행 ─────────────────────────
+def default_send(text):
+    tok = os.getenv("FR_TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+    chat = os.getenv("FR_TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID")
+    if not tok or not chat:
+        print("[macro] 텔레그램 설정 없음:\n" + text)
+        return False
+    r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
+                      json={"chat_id": chat, "text": text, "disable_web_page_preview": True}, timeout=10)
+    return r.ok
+
+
+def run(send=None, force=False):
+    """수집 → 국면 갱신 → 알림 → 저장. 하루 1회 가드(force로 무시)."""
+    send = send or default_send
+    st = load_state()
+    today = datetime.now(KST).strftime("%Y-%m-%d")
+    if not force and st.get("last_run") == today:
+        return {"skipped": True}
+    snap = collect()
+    if "real" not in snap["values"]:
+        # 핵심(실질금리) 없으면 브리핑 보류 → 다음 시간 재시도. 3번째 실패에만 경고 1회.
+        st["_fail"] = st.get("_fail", 0) + 1
+        if st["_fail"] == 3:
+            send("⚠️ 매크로 데이터 수집 3회 실패: " + ", ".join(list(snap["errors"])[:6]))
+        return {"skipped": False, "failed": True, "errors": snap["errors"]}
+    st["_fail"] = 0
+    switched = update_regime(st, snap["regime_raw"])
+    moves = big_moves(st, snap["m"])
+    send(brief_text(snap, st))
+    if switched:
+        a, b = switched
+        send(f"{REGIME_ICON.get(b, '⚪')} 매크로 국면 전환: {a} → {b}\n{REGIME_DESC.get(b, '')}")
+    if moves:
+        send("📊 매크로 큰 변화\n" + "\n".join(moves))
+    st["last_run"] = today
+    st["last"] = {"time": snap["time"], "m": snap["m"], "values": snap["values"],
+                  "errors": snap["errors"], "src": snap["src"], "raw": snap["regime_raw"]}
+    save_state(st)
+    return {"skipped": False, "regime": st.get("regime"), "switched": switched, "moves": moves}
+
+
+def tick(send=None, now=None):
+    """funding_bot 매시 사이클에서 호출. MACRO_HOUR(KST) 이후 하루 1회
+    (재배포·수집 실패로 놓치면 다음 시간에 자동으로 다시 시도)."""
+    if os.getenv("MACRO_ALERT", "1") == "0":
+        return None
+    now = now or datetime.now(KST)
+    if now.hour < int(os.getenv("MACRO_HOUR", "8")):
+        return None
+    if not _run_lock.acquire(blocking=False):
+        return None
+    try:
+        return run(send)
+    except Exception as e:  # noqa: BLE001  매크로 실패가 신호봇을 멈추면 안 됨
+        print(f"[macro] 실행 실패: {e}")
+        return {"error": str(e)}
+    finally:
+        _run_lock.release()
+
+
+# ───────────────────────── Flask 라우트 ─────────────────────────
+def register(app, send=None):
+    from flask import jsonify, request
+
+    @app.route("/macro/status")
+    def macro_status():
+        st = load_state()
+        return jsonify({
+            "빌드": BUILD,
+            "켜짐": os.getenv("MACRO_ALERT", "1") != "0",
+            "저장": f"{st.get('_mode', '메모리')} 저장 중",
+            "국면": st.get("regime"), "국면 시작": st.get("regime_since"),
+            "전환 대기": st.get("pending"), "대기 횟수": st.get("pending_n", 0),
+            "큰 변화 상태": st.get("flags", {}),
+            "마지막 실행": st.get("last_run"), "마지막 값": st.get("last"),
+            "기준값": T,
+        })
+
+    def _authed():
+        key = os.getenv("MACRO_KEY")
+        return not key or request.args.get("key") == key
+
+    @app.route("/macro/test")
+    def macro_test():
+        """수집만 점검. ?send=1이면 브리핑을 텔레그램으로 보냄(상태 변경 없음)."""
+        snap = collect()
+        if request.args.get("send") == "1" and _authed():
+            (send or default_send)(brief_text(snap, {"regime": snap["regime_raw"]}))
+        return jsonify({"빌드": BUILD, "국면(원시)": snap["regime_raw"], "출처": snap["src"],
+                        "값": snap["values"], "변화": snap["m"], "오류": snap["errors"]})
+
+    @app.route("/macro/run")
+    def macro_run():
+        """수동 실행. ?force=1이면 오늘 이미 돌았어도 다시 실행. MACRO_KEY 설정 시 ?key= 필요."""
+        if not _authed():
+            return jsonify({"error": "key 필요"}), 403
+        return jsonify(run(send, force=request.args.get("force") == "1"))
+
+    return app

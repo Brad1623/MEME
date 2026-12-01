@@ -129,6 +129,10 @@ import funding_bot
 funding_bot.start()
 app.register_blueprint(funding_bot.fr_bp)
 
+# 매크로 스캐너 확인 주소: /macro/status · /macro/test · /macro/run
+import macro_watch
+macro_watch.register(app, funding_bot.telegram)
+
 
 @app.route("/")
 def health():
