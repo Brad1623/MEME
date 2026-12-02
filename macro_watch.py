@@ -17,7 +17,7 @@ macro_watch.py — 매크로 지표 스캐너 + 텔레그램 알림 (정보용, 
 - (FR_)UPSTASH_REDIS_REST_URL / TOKEN  (funding_bot과 같은 DB)
 - (FR_)TELEGRAM_BOT_TOKEN / CHAT_ID  (send 함수를 넘기지 않을 때만 사용)
 
-빌드 2026-12-02a
+빌드 2026-12-02b
 """
 import csv
 import io
@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-BUILD = "2026-12-02a"
+BUILD = "2026-12-02b"
 KST = timezone(timedelta(hours=9))
 UA = {"User-Agent": "Mozilla/5.0 (macro_watch)"}
 TIMEOUT = 8   # gunicorn 기본 타임아웃(30초) 안에 /macro/test가 끝나도록
@@ -81,7 +81,7 @@ def parse_fred_csv(text):
 
 FRED_UA = {"User-Agent": "signal-bot/1.0"}
 FRED_TIMEOUT = (5, 12)     # (연결, 읽기)
-DEADLINE = 50              # 수집 전체 상한(초). 넘으면 못 받은 지표만 빼고 진행
+DEADLINE = 90              # 수집 전체 상한(초). 백그라운드 실행이라 웹 타임아웃과 무관
 
 
 def fetch_fred(series, keep=200):
@@ -129,17 +129,30 @@ def parse_tsy_csv(text, col="10 yr"):
     return sorted(set(out))
 
 
+_tsy_cache = {}   # (kind, year) → (받은 시각, rows)
+
+
+def _tsy_year(kind, yr, ttl):
+    hit = _tsy_cache.get((kind, yr))
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    r = requests.get(TSY_URL.format(y=yr, t=TSY_TYPE[kind]), headers=UA, timeout=(5, 20))
+    r.raise_for_status()
+    rows = parse_tsy_csv(r.text)
+    if not rows:
+        raise RuntimeError(f"재무부 {kind} {yr} 빈 응답")
+    _tsy_cache[(kind, yr)] = (time.time(), rows)
+    return rows
+
+
 def fetch_tsy(kind):
+    """올해(1시간 캐시) + 지난해(24시간 캐시, 실패해도 무시)."""
     y = datetime.now(KST).year
-    rows = []
-    for yr in (y, y - 1):            # 1년 범위 계산용으로 2년치
-        try:
-            r = requests.get(TSY_URL.format(y=yr, t=TSY_TYPE[kind]), headers=UA, timeout=(5, 12))
-            r.raise_for_status()
-            rows = parse_tsy_csv(r.text) + rows
-        except Exception:  # noqa: BLE001
-            if yr == y:
-                raise
+    rows = list(_tsy_year(kind, y, 3600))
+    try:
+        rows = _tsy_year(kind, y - 1, 86400) + rows
+    except Exception:  # noqa: BLE001
+        pass
     if len(rows) <= 21:
         raise RuntimeError(f"재무부 {kind} 데이터 부족({len(rows)}행)")
     return sorted(set(rows))
@@ -295,7 +308,8 @@ def collect():
 
     # FRED는 한 줄로(동시 요청 금지) 별도 스레드에서. 상한 넘으면 남은 건 건너뜀
     fred, fred_err = {}, {}
-    fred_ids = [("bei", "T10YIE"), ("walcl", "WALCL"), ("tga", "WTREGEN"), ("rrp", "RRPONTSYD")]
+    fred_ids = [("bei", "T10YIE"), ("walcl", "WALCL"), ("tga", "WTREGEN"), ("rrp", "RRPONTSYD"),
+                ("real_f", "DFII10"), ("nom_f", "DGS10")]   # 뒤 2개: 재무부 실패 시 백업
 
     def chain():
         for k, sid in fred_ids:
@@ -322,7 +336,14 @@ def collect():
     th.join(timeout=left())
     got = dict(fred)
     got.update(rates)
+    for k in ("real", "nom"):                 # 재무부 실패 → FRED 값으로 대체
+        if k not in got and f"{k}_f" in got:
+            got[k] = got[f"{k}_f"]
+            snap["src"][k] = "fred(백업)"
+            err[k + "_재무부"] = err.pop(k, "실패")
     for k, _ in fred_ids:
+        if k.endswith("_f"):
+            continue
         if k not in got:
             err[k] = fred_err.get(k, "FRED 시간 초과")
     if "bei" in got:
@@ -658,10 +679,15 @@ def run(send=None, force=False):
     if "real" not in snap["values"]:
         # 핵심(실질금리) 없으면 브리핑 보류 → 다음 시간 재시도. 3번째 실패에만 경고 1회.
         st["_fail"] = st.get("_fail", 0) + 1
+        st["last_fail"] = {"time": snap["time"], "errors": snap["errors"], "count": st["_fail"]}
+        if st["_fail"] in (1, 3):
+            save_state(st)                    # 웹 화면(/macro/status)에서 사유 확인용
         if st["_fail"] == 3:
-            send("⚠️ 매크로 데이터 수집 3회 실패: " + ", ".join(list(snap["errors"])[:6]))
+            detail = "\n".join(f"- {k}: {str(v)[:90]}" for k, v in list(snap["errors"].items())[:4])
+            send("⚠️ 매크로 데이터 수집 3회 실패 (10분마다 재시도 중)\n" + detail)
         return {"skipped": False, "failed": True, "errors": snap["errors"]}
     st["_fail"] = 0
+    st.pop("last_fail", None)
     switched = update_regime(st, snap["regime_raw"])
     moves = big_moves(st, snap["m"])
     send(brief_text(snap, st))
@@ -704,6 +730,7 @@ def start(send=None, every=600):
     if _sched["started"]:
         return
     _sched["started"] = True
+    _sched["pid"] = os.getpid()
 
     def loop():
         time.sleep(30)
@@ -726,6 +753,11 @@ def register(app, send=None):
     @app.route("/macro/status")
     def macro_status():
         st = load_state()
+        other = _sched.get("pid") not in (None, os.getpid())
+        if other:                              # 백그라운드 스레드가 다른 프로세스에서 도는 경우
+            with _lock:
+                _mem["state"] = None
+            st = load_state()
         return jsonify({
             "빌드": BUILD,
             "켜짐": os.getenv("MACRO_ALERT", "1") != "0",
@@ -733,7 +765,10 @@ def register(app, send=None):
             "국면": st.get("regime"), "국면 시작": st.get("regime_since"),
             "전환 대기": st.get("pending"), "대기 횟수": st.get("pending_n", 0),
             "큰 변화 상태": st.get("flags", {}),
-            "마지막 실행": st.get("last_run"), "스케줄러": _sched, "마지막 값": st.get("last"),
+            "마지막 실행": st.get("last_run"), "마지막 실패": st.get("last_fail"),
+            "스케줄러": ({"주의": "백그라운드는 다른 프로세스에서 실행 중 — 위 값은 Upstash 기록 기준"}
+                     if other else _sched),
+            "마지막 값": st.get("last"),
             "기준값": T,
         })
 

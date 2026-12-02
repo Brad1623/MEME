@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-이벤트 신호 봇 (페이퍼 트레이딩 기록 + 텔레그램 알림) — 빌드 2026-12-02a
+이벤트 신호 봇 (페이퍼 트레이딩 기록 + 텔레그램 알림) — 빌드 2026-12-02b
   FR  펀딩비 숏쏠림 롱      (횡보 쪽 · v5 변형 D)
   VS  거래량 폭발 추종       (추세 쪽 · 2026-10-22 사전등록 검증 A·B 합격)
 
@@ -31,6 +31,10 @@ VS  대상 VS_SYMBOLS 39개 (검증 A·B 코인 합집합)
     실질금리 데이터: FRED 응답 지연(무한 대기)으로 루프가 멈춘 문제 → 미 재무부 공식 데이터로 교체
       (FRED DFII10·DGS10의 원천과 같은 숫자 · 기대인플레는 명목−실질) · 매크로 갱신 최대 60초 제한
     루프 진행 단계를 /fr/status 'stage'에 표시 · 45분 넘게 한 단계에 멈추면 루프를 새로 띄움
+상태 화면 (2026-12-02b)
+    gunicorn이 앱을 먼저 불러온 뒤 작업 프로세스를 복제하면, 웹 요청을 받는 프로세스의 메모리는
+    복제 시점에 멈춘 사본 → /fr/status가 실제와 다르게 보임(runs 0 등).
+    → 매 실행 후 진행 정보를 Upstash fr:info에 저장(시간당 1회), 다른 프로세스면 Upstash에서 읽어 표시
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 구조 (MEME 앱 패턴)
@@ -93,7 +97,7 @@ MACRO_STALE_DAYS = 7       # FRED 값이 이보다 오래되면 필터 적용 �
 BYBIT = "https://api.bybit.com"
 KST = timezone(timedelta(hours=9))
 H_MS = 3600 * 1000
-STATE_KEY, CLOSED_KEY = "fr:state", "fr:closed"
+STATE_KEY, CLOSED_KEY, INFO_KEY = "fr:state", "fr:closed", "fr:info"
 
 fr_bp = Blueprint("funding_bot", __name__)
 _state = None
@@ -633,6 +637,8 @@ def _loop(gen):
                 _info["runs"] += 1
                 _info["last_run"] = int(time.time() * 1000)
                 _info["last_error"] = "; ".join(rep["errors"])[:500] or None
+                if _info["persist"]:
+                    r_cmd("SET", INFO_KEY, json.dumps(_info_public()))
                 if rep["opened"] or rep["closed"] or rep["errors"]:
                     print(f"[신호봇] {rep}")
         except Exception:
@@ -675,11 +681,19 @@ def start():
     if _info["started"]:
         return
     _info["started"] = True
+    _info["pid"] = os.getpid()
     threading.Thread(target=_watch, daemon=True, name="signal_bot_watch").start()
     macro_watch.start(telegram)       # 매크로 브리핑은 별도 스레드 (신호봇 루프와 독립)
 
 
 # ───────────────── 라우트 (메모리만 · Upstash 안 씀) ─────────────────
+def _info_public():
+    d = {k: v for k, v in _info.items() if k != "lock"}
+    d["루프"] = _gen["n"]
+    d["saved_at"] = int(time.time() * 1000)
+    return d
+
+
 def _status_info():
     d = {k: v for k, v in _info.items() if k != "lock"}
     d["stage_since"] = fmt_t(d.get("stage_since"))
@@ -688,11 +702,36 @@ def _status_info():
     return d
 
 
+_remote = {"t": 0, "state": None, "info": None}
+
+
+def _remote_view():
+    """웹 프로세스 ≠ 신호봇 프로세스일 때 Upstash 기록을 읽음 (60초 캐시)."""
+    c = _remote
+    if time.time() - c["t"] > 60:
+        ok1, v1 = r_cmd("GET", STATE_KEY)
+        ok2, v2 = r_cmd("GET", INFO_KEY)
+        c["state"] = _parse(v1) if ok1 and v1 else None
+        try:
+            c["info"] = json.loads(v2) if ok2 and v2 else None
+        except Exception:
+            c["info"] = None
+        c["t"] = time.time()
+    return c["state"], c["info"]
+
+
 @fr_bp.route("/fr/status")
 def route_status():
-    s = _state
+    s, info, src = _state, None, "이 프로세스 메모리"
+    if _info.get("pid") not in (None, os.getpid()):
+        s, info = _remote_view()
+        src = "Upstash 기록 (신호봇은 다른 프로세스에서 실행 중)"
+    if info is None:
+        info = _info_public()
+    info = {**info, "stage_since": fmt_t(info.get("stage_since")), "last_run": fmt_t(info.get("last_run")),
+            "saved_at": fmt_t(info.get("saved_at"))}
     if s is None:
-        return jsonify({"state": "아직 로드 전 (다음 매시 03분에 로드)", **_status_info()})
+        return jsonify({"state": "아직 로드 전 (다음 매시 03분에 로드)", "출처": src, **info})
     return jsonify({
         "FR 롱": summary_line(s["stats"].get("FR")),
         "VS 롱": summary_line(s["stats"].get("VS_L")),
@@ -705,9 +744,10 @@ def route_status():
         "롱 차단 중": macro_block(s, int(time.time() * 1000)),
         "신호": _switches(),
         "실질금리": macro_line(s.get("macro")),
-        "저장": "Upstash 저장 중" if _info["persist"] else "메모리 모드 (Upstash 불가)",
-        "last_run": fmt_t(_info["last_run"]), "runs": _info["runs"], "last_error": _info["last_error"],
-        **{k: v for k, v in _status_info().items() if k in ("stage", "stage_since", "stalls", "루프")},
+        "저장": "Upstash 저장 중" if info.get("persist") else "메모리 모드 (Upstash 불가)",
+        "last_run": info.get("last_run"), "runs": info.get("runs"), "last_error": info.get("last_error"),
+        "stage": info.get("stage"), "stage_since": info.get("stage_since"), "stalls": info.get("stalls"),
+        "루프": info.get("루프"), "기록 시각": info.get("saved_at"), "출처": src,
     })
 
 
