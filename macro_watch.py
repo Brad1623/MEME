@@ -3,7 +3,8 @@ macro_watch.py — 매크로 지표 스캐너 + 텔레그램 알림 (정보용, 
 
 지표: 실질·명목금리(미 재무부 10년) · 기대인플레(FRED T10YIE, 실패 시 명목−실질)
       달러(DXY) · 금 · 구리 · 구리/금 비율 · 순유동성(WALCL − TGA − RRP)
-      하이일드 금리차(FRED BAMLH0A0HYM2) · BofA 긴축/완화 순환도 위치 추정
+      하이일드 금리차(FRED BAMLH0A0HYM2) · VIX · 장단기 금리차(10Y−3M, FRED T10Y3M)
+      → 3축(금융 긴축 · 경기 · 유동성/위험선호) 투자 환경 평가 · BofA 순환도 위치 추정
 
 동작
 - start(send): 자체 스레드가 10분마다 tick → KST MACRO_HOUR(기본 8시) 이후 하루 1회 실행
@@ -18,7 +19,7 @@ macro_watch.py — 매크로 지표 스캐너 + 텔레그램 알림 (정보용, 
 - (FR_)UPSTASH_REDIS_REST_URL / TOKEN  (funding_bot과 같은 DB)
 - (FR_)TELEGRAM_BOT_TOKEN / CHAT_ID  (send 함수를 넘기지 않을 때만 사용)
 
-빌드 2026-12-06a
+빌드 2026-12-06b
 """
 import csv
 import io
@@ -34,7 +35,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-BUILD = "2026-12-06a"
+BUILD = "2026-12-06b"
 KST = timezone(timedelta(hours=9))
 UA = {"User-Agent": "Mozilla/5.0 (macro_watch)"}
 TIMEOUT = 8   # gunicorn 기본 타임아웃(30초) 안에 /macro/test가 끝나도록
@@ -59,9 +60,11 @@ REGIME_DESC = {
     "침체 공포형": "실질금리 하락이지만 구리 약세/달러 강세 → 안전자산 쏠림, 위험자산 주의",
     "긴축형": "실질금리 상승(물가 기대는 오르지 않음) → 달러 강세, 금·성장주·코인 압박",
     "인플레형": "기대인플레 상승, 실질금리 보합 → 금·구리 등 실물자산 우호",
+    "성장형": "실질금리·기대인플레 동반 상승 → 경기 기대 반영, 금리 부담은 있으나 위험자산 우호 가능",
     "혼합/보합": "뚜렷한 방향 없음",
 }
-REGIME_ICON = {"유동성 확대형": "🟢", "침체 공포형": "🟠", "긴축형": "🔴", "인플레형": "🟡", "혼합/보합": "⚪"}
+REGIME_ICON = {"유동성 확대형": "🟢", "침체 공포형": "🟠", "긴축형": "🔴", "인플레형": "🟡",
+               "성장형": "🟣", "혼합/보합": "⚪"}
 
 _mem = {"state": None}
 _lock = threading.Lock()
@@ -115,6 +118,8 @@ def fetch_fred(series, keep=300):
 # 미 재무부 공식 금리 (키 불필요) — 실질금리(TIPS 10년)·명목금리(10년)
 TSY_URL = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
            "daily-treasury-rates.csv/{y}/all?type={t}&field_tdr_date_value={y}&page&_format=csv")
+TSY_URL2 = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+            "daily-treasury-rates.csv/{y}/all?type={t}&field_tdr_date_value={y}")
 TSY_TYPE = {"real": "daily_treasury_real_yield_curve", "nom": "daily_treasury_yield_curve"}
 
 
@@ -141,8 +146,16 @@ def _tsy_year(kind, yr, ttl):
     hit = _tsy_cache.get((kind, yr))
     if hit and time.time() - hit[0] < ttl:
         return hit[1]
-    r = requests.get(TSY_URL.format(y=yr, t=TSY_TYPE[kind]), headers=UA, timeout=(5, 20))
-    r.raise_for_status()
+    last = None
+    for url in (TSY_URL, TSY_URL2):          # 주소 형식 변경(404) 대비 두 가지 시도
+        try:
+            r = requests.get(url.format(y=yr, t=TSY_TYPE[kind]), headers=UA, timeout=(5, 20))
+            r.raise_for_status()
+            break
+        except Exception as e:  # noqa: BLE001
+            last = e
+    else:
+        raise last
     rows = parse_tsy_csv(r.text)
     if not rows:
         raise RuntimeError(f"재무부 {kind} {yr} 빈 응답")
@@ -194,6 +207,7 @@ MARKET = {  # 이름: (야후 심볼, 스투크 심볼)
     "dxy": ("DX-Y.NYB", "dx.f"),
     "gold": ("GC=F", "gc.f"),
     "copper": ("HG=F", "hg.f"),
+    "vix": ("^VIX", "vi.f"),
 }
 
 
@@ -270,25 +284,73 @@ def net_liquidity(walcl, tga, rrp):
 
 
 def classify(m):
-    """m: real_bp, bei_bp, dxy_pct, cg_pct, gold_pct, copper_pct, liq_b (None 허용)"""
+    """국면 판별 — 위에서부터 먼저 맞는 것 하나 (우선순위 고정).
+    1 침체 공포형(신용 경색 우선) → 2 긴축형 → 3 성장형 → 4 인플레형 → 5 유동성 확대형 → 6 혼합/보합"""
     g = lambda k: m.get(k)  # noqa: E731
-    r, b, d, cg, liq = g("real_bp"), g("bei_bp"), g("dxy_pct"), g("cg_pct"), g("liq_b")
-    hy = g("hy_bp")
+    r, b, d, cg, liq, hy = (g("real_bp"), g("bei_bp"), g("dxy_pct"), g("cg_pct"), g("liq_b"), g("hy_bp"))
+    ge = lambda x, t: x is not None and x >= t    # noqa: E731
+    le = lambda x, t: x is not None and x <= -t   # noqa: E731
     if r is None:
         return "혼합/보합"
-    if r <= -T["real_bp"]:
-        if d is not None and d <= -T["dxy_pct"] and ((cg is not None and cg >= 0) or (liq is not None and liq > 0)):
-            return "유동성 확대형"
-        if ((cg is not None and cg <= -T["cg_pct"]) or (hy is not None and hy >= T["big_hy"])
-                or (d is not None and d >= T["dxy_pct"] and b is not None and b <= -T["bei_bp"])):
-            return "침체 공포형"
-        return "혼합/보합"
-    if r >= T["real_bp"] and (b is None or b < T["bei_bp"]):
+    credit = ge(hy, T["big_hy"]) and le(cg, T["cg_pct"])                       # 신용 경색 + 경기 비관
+    if credit or (le(r, T["real_bp"]) and (le(cg, T["cg_pct"]) or ge(hy, T["big_hy"])
+                                           or (ge(d, T["dxy_pct"]) and le(b, T["bei_bp"])))):
+        return "침체 공포형"
+    if ge(r, T["real_bp"]) and not ge(b, T["bei_bp"]):
         return "긴축형"
-    if b is not None and b >= T["bei_bp"] and r < T["real_bp"]:
-        if (g("gold_pct") or 0) > 0 or (g("copper_pct") or 0) > 0:
-            return "인플레형"
+    if ge(r, T["real_bp"]) and ge(b, T["bei_bp"]):
+        return "성장형"
+    if ge(b, T["bei_bp"]) and ((g("gold_pct") or 0) > 0 or (g("copper_pct") or 0) > 0):
+        return "인플레형"
+    if le(r, T["real_bp"]) and le(d, T["dxy_pct"]) and ((cg is not None and cg >= 0) or (liq is not None and liq > 0)):
+        return "유동성 확대형"
     return "혼합/보합"
+
+
+AXES = [  # (축 이름, [(변화 키, 기준, 오르면 좋음?)])
+    ("금융 긴축", [("real_bp", 10, False), ("dxy_pct", 1.0, False), ("hy_bp", 25, False)]),
+    ("경기", [("cg_pct", 3.0, True), ("copper_pct", 5.0, True)]),
+    ("유동성·위험선호", [("liq_b", 100.0, True), ("vix_lvl", None, None)]),
+]
+
+
+def axes_view(m):
+    """3축 평가: 각 지표가 개선 +1 / 악화 −1, 평균 ≥0.5 개선 · ≤−0.5 악화."""
+    out = []
+    for name, items in AXES:
+        votes = []
+        for k, th, up_good in items:
+            x = m.get(k)
+            if x is None:
+                continue
+            if k == "vix_lvl":                       # VIX는 수준: 25 이상 공포, 16 이하 안정
+                votes.append(-1 if x >= 25 else 1 if x <= 16 else 0)
+                continue
+            if abs(x) < th:
+                votes.append(0)
+            else:
+                votes.append(1 if (x > 0) == up_good else -1)
+        if not votes:
+            out.append((name, "데이터 없음"))
+            continue
+        avg = sum(votes) / len(votes)
+        out.append((name, "개선" if avg >= 0.5 else "악화" if avg <= -0.5 else "중립"))
+    st = [v for _, v in out if v != "데이터 없음"]
+    bad, good = st.count("악화"), st.count("개선")
+    fin, grow = out[0][1], out[1][1]
+    if st and bad == len(st):
+        env = "매우 불리"
+    elif st and good == len(st):
+        env = "매우 우호"
+    elif fin == "개선" and grow == "악화":
+        env = "침체 우려 (완화 기대 vs 경기 둔화)"
+    elif bad >= 2 or (bad >= 1 and good == 0):
+        env = "불리"
+    elif good >= 2 or (good >= 1 and bad == 0):
+        env = "우호"
+    else:
+        env = "중립·혼합"
+    return out, env
 
 
 def collect():
@@ -315,8 +377,8 @@ def collect():
 
     # FRED는 한 줄로(동시 요청 금지) 별도 스레드에서. 상한 넘으면 남은 건 건너뜀
     fred, fred_err = {}, {}
-    fred_ids = [("bei", "T10YIE"), ("hy", "BAMLH0A0HYM2"), ("walcl", "WALCL"), ("tga", "WTREGEN"),
-                ("rrp", "RRPONTSYD"),
+    fred_ids = [("bei", "T10YIE"), ("hy", "BAMLH0A0HYM2"), ("curve", "T10Y3M"), ("walcl", "WALCL"),
+                ("tga", "WTREGEN"), ("rrp", "RRPONTSYD"), ("vix_f", "VIXCLS"),
                 ("real_f", "DFII10"), ("nom_f", "DGS10")]   # 뒤 2개: 재무부 실패 시 백업
 
     def chain():
@@ -363,7 +425,10 @@ def collect():
         err.pop("bei", None)
     fred = got
 
-    for key, mk in [("real", "real_bp"), ("bei", "bei_bp"), ("nom", "nom_bp"), ("hy", "hy_bp")]:
+    if "real" in fred and len(fred["real"]) > 5:
+        m["real_5d"] = round((fred["real"][-1][1] - fred["real"][-6][1]) * 100, 1)
+    for key, mk in [("real", "real_bp"), ("bei", "bei_bp"), ("nom", "nom_bp"), ("hy", "hy_bp"),
+                    ("curve", "curve_bp")]:
         ser = fred.get(key)
         if ser and fresh(key, ser):
             v[key] = (ser[-1][0], round(ser[-1][1], 3))
@@ -389,6 +454,16 @@ def collect():
         except Exception as e:  # noqa: BLE001
             err[name] = str(e)[:160]
     ex.shutdown(wait=False)
+
+    if "vix" not in v and fred.get("vix_f") and fresh("vix", fred["vix_f"]):
+        mk_series["vix"] = fred["vix_f"]
+        v["vix"] = (fred["vix_f"][-1][0], round(fred["vix_f"][-1][1], 2))
+        snap["src"]["vix"] = "fred"
+        err.pop("vix", None)
+        c = change(fred["vix_f"], 20, pct=True)
+        m["vix_pct"] = None if c is None else round(c, 2)
+    if "vix" in v:
+        m["vix_lvl"] = v["vix"][1]
 
     if "gold" in mk_series and "copper" in mk_series:
         cg = ratio_series(mk_series["copper"], mk_series["gold"])
@@ -516,7 +591,7 @@ def _d(date_str):
 
 NAME = {"real": "실질금리", "bei": "기대인플레", "nom": "명목금리", "hy": "하이일드 금리차",
         "dxy": "달러", "gold": "금", "copper": "구리", "cu_au": "구리/금", "liq": "순유동성",
-        "walcl": "연준 자산", "tga": "재무부 계좌", "rrp": "역레포"}
+        "walcl": "연준 자산", "tga": "재무부 계좌", "rrp": "역레포", "vix": "VIX", "curve": "장단기 금리차"}
 
 # (변화 키, 의미 있는 변화 기준, 단위, 오를 때 뜻, 내릴 때 뜻)
 IND = {
@@ -529,6 +604,8 @@ IND = {
     "copper": ("copper_pct", 5.0, "%", "경기 기대 개선", "경기 둔화 우려"),
     "cu_au": ("cg_pct", 3.0, "%", "위험 선호(경기 낙관)", "위험 회피(경기 비관)"),
     "liq": ("liq_b", 100.0, "liq", "시장에 돈이 늘어남 · 코인 순풍", "시장에서 돈이 빠짐 · 코인 역풍"),
+    "vix": ("vix_pct", 20.0, "%", "공포 확대", "공포 진정"),
+    "curve": ("curve_bp", 15, "bp", "곡선 가팔라짐", "곡선 평탄해짐"),
 }
 BIGK = {"dxy": "big_dxy", "cu_au": "big_cg", "liq": "big_liq", "hy": "big_hy"}
 
@@ -599,19 +676,16 @@ def brief_text(snap, st):
     if st.get("pending"):
         L.append(f"<i>전환 대기: {st['pending']} ({st.get('pending_n', 0)}/2일)</i>")
 
-    # 한 줄 요약
-    if len(head) >= 3:
-        verdict = "롱 신호는 크기 축소·관망"
-    elif len(tail) >= 3:
-        verdict = "롱 신호에 우호적인 환경"
-    else:
-        verdict = "엇갈림 · 개별 신호 위주"
-    L += ["", f"📌 <b>코인 관점</b>  역풍 {len(head)} · 순풍 {len(tail)} → {verdict}"]
+    # 3축 투자 환경
+    axes, env = axes_view(m)
+    icon = {"개선": "🟢", "중립": "⚪", "악화": "🔴"}
+    L += ["", f"📌 <b>투자 환경: {e(env)}</b>"]
+    L.append("  ".join(f"{icon.get(st_, '·')} {n} {st_}" for n, st_ in axes))
     if head or tail:
         L.append("<i>" + " · ".join(([f"역풍 {', '.join(head)}"] if head else [])
                                     + ([f"순풍 {', '.join(tail)}"] if tail else [])) + "</i>")
 
-    def row(key, val):
+    def row(key, val, extra=None):
         if key not in v:
             L.append(f"• {NAME[key]}  <i>데이터 없음</i>")
             return
@@ -635,8 +709,12 @@ def brief_text(snap, st):
             where = ("1년 최고 수준" if top <= 5 else "1년 최저 수준" if top >= 95
                      else f"1년 범위 위에서 {top:.0f}%")
             note = f"{note} · {where}" if note else where
+        if key == "real" and m.get("real_5d") is not None:
+            note = (note + " · " if note else "") + f"최근 5일 {m['real_5d']:+.0f}bp"
         if key == "real" and (m.get("real_bp") or 0) >= 10:
             note = (note + " · " if note else "") + "신호봇 롱 차단 조건"
+        if extra:
+            note = f"{note} · {extra}" if note else extra
         if note:
             L.append(f"   └ {e(note)}")
 
@@ -648,8 +726,12 @@ def brief_text(snap, st):
     row("nom", f"{v['nom'][1]:.2f}%" if "nom" in v else "")
 
     hd = _d(v["hy"][0]) if "hy" in v else "?"
-    L += ["", f"🏦 <b>신용</b>  <i>{hd} · 20영업일</i>"]
+    L += ["", f"🏦 <b>신용·경기 곡선</b>  <i>{hd} · 20영업일</i>"]
     row("hy", f"{v['hy'][1]:.2f}%" if "hy" in v else "")
+    if "curve" in v:
+        cv = v["curve"][1]
+        row("curve", f"{cv:+.2f}%p", "역전(단기>장기) · 침체 경계" if cv < 0 else
+            "역전 해소 직후 · 과거 침체 전후에 자주 나타남" if cv < 0.5 else "정상 기울기")
 
     md = _d(v["dxy"][0]) if "dxy" in v else "?"
     L += ["", f"🌍 <b>달러·원자재</b>  <i>{md} · 20일</i>"]
@@ -659,8 +741,11 @@ def brief_text(snap, st):
     row("cu_au", f"{v['cu_au'][1]:.2f}" if "cu_au" in v else "")
 
     ld = _d(v["liq"][0]) if "liq" in v else "?"
-    L += ["", f"💧 <b>유동성</b>  <i>{ld} · 4주</i>"]
+    L += ["", f"💧 <b>유동성·위험선호</b>  <i>{ld} · 4주 / VIX 20일</i>"]
     row("liq", f"{v['liq'][1] / 1000:.2f}조$" if "liq" in v else "")
+    if "vix" in v:
+        vx = v["vix"][1]
+        row("vix", f"{vx:.1f}", "공포 구간(25↑)" if vx >= 25 else "안정 구간(16↓)" if vx <= 16 else "보통 구간")
 
     pos, checks = cycle_view(m)
     L += ["", sep, "🧭 <b>사이클 위치</b>  <i>BofA 긴축↔완화 순환도</i>",

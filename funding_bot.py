@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-이벤트 신호 봇 (페이퍼 트레이딩 기록 + 텔레그램 알림) — 빌드 2026-12-02b
+이벤트 신호 봇 (페이퍼 트레이딩 기록 + 텔레그램 알림) — 빌드 2026-12-06a
   FR  펀딩비 숏쏠림 롱      (횡보 쪽 · v5 변형 D)
   VS  거래량 폭발 추종       (추세 쪽 · 2026-10-22 사전등록 검증 A·B 합격)
 
@@ -35,6 +35,10 @@ VS  대상 VS_SYMBOLS 39개 (검증 A·B 코인 합집합)
     gunicorn이 앱을 먼저 불러온 뒤 작업 프로세스를 복제하면, 웹 요청을 받는 프로세스의 메모리는
     복제 시점에 멈춘 사본 → /fr/status가 실제와 다르게 보임(runs 0 등).
     → 매 실행 후 진행 정보를 Upstash fr:info에 저장(시간당 1회), 다른 프로세스면 Upstash에서 읽어 표시
+데이터 안전장치 (2026-12-06a · 필터 규칙은 그대로)
+    필터용 금리: 재무부 실패 시 FRED DFII10·DGS10로 자동 대체 (같은 원천 숫자)
+    금리 데이터가 4일 넘게 갱신 안 되면 텔레그램 경고 1회 (7일 넘으면 규칙상 필터가 꺼진다는 안내)
+    /fr/export?key=… : 청산 기록 원본(fr:closed) 내려받기 → 12/22 판정 스크립트(fr_judge.py)용
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 구조 (MEME 앱 패턴)
@@ -248,7 +252,12 @@ def treasury_series(sid):
     """FRED 대신 미 재무부 10년 금리. DFII10=실질, DGS10=명목, T10YIE=명목−실질."""
     c = _tsy_cache
     if time.time() - c["t"] > 600 or c["real"] is None:
-        c["real"], c["nom"] = macro_watch.fetch_tsy("real"), macro_watch.fetch_tsy("nom")
+        try:
+            c["real"], c["nom"] = macro_watch.fetch_tsy("real"), macro_watch.fetch_tsy("nom")
+            c["src"] = "재무부"
+        except Exception:
+            c["real"], c["nom"] = macro_watch.fetch_fred("DFII10"), macro_watch.fetch_fred("DGS10")
+            c["src"] = "FRED(백업)"
         c["t"] = time.time()
     if sid == "DFII10":
         return c["real"]
@@ -335,6 +344,23 @@ def update_macro(state, now_ms, get_series=treasury_series, send=telegram):
     return True
 
 
+MACRO_WARN_DAYS = 4
+
+
+def macro_stale_check(state, now_ms, send=telegram):
+    """금리 데이터가 오래되면 경고 1회 (필터 동작은 바꾸지 않음)."""
+    m = state.get("macro")
+    if not m:
+        return
+    age = (datetime.fromtimestamp(now_ms / 1000, timezone.utc).date()
+           - datetime.strptime(m["date"], "%Y-%m-%d").date()).days
+    if age > MACRO_WARN_DAYS and state.get("macro_stale_warned") != m["date"]:
+        state["macro_stale_warned"] = m["date"]
+        send(f"⚠️ [필터] 실질금리 데이터가 {age}일째 갱신 안 됨 (마지막 {m['date']}, 현재 국면 {m['tag']})\n"
+             f"{MACRO_STALE_DAYS}일을 넘으면 규칙상 필터가 꺼져 롱 신규 진입이 열립니다. "
+             f"/fr/test 로 데이터 연결을 확인하세요.")
+
+
 def fmt_t(ms):
     return datetime.fromtimestamp(ms / 1000, KST).strftime("%m/%d %H:%M") if ms else "-"
 
@@ -385,7 +411,11 @@ def run_once(state, now_ms, get_hist=funding_history, get_px=prices, get_bars=kl
     try:
         changed = update_macro(state, now_ms, send=send) or changed
     except Exception as e:
-        rep["errors"].append(f"매크로(재무부): {e}")
+        rep["errors"].append(f"매크로(금리): {e}")
+    try:
+        macro_stale_check(state, now_ms, send)
+    except Exception:
+        pass
     px = get_px()
     hist_cache = {}
 
@@ -749,6 +779,25 @@ def route_status():
         "stage": info.get("stage"), "stage_since": info.get("stage_since"), "stalls": info.get("stalls"),
         "루프": info.get("루프"), "기록 시각": info.get("saved_at"), "출처": src,
     })
+
+
+@fr_bp.route("/fr/export")
+def route_export():
+    """청산 기록 원본(실제+그림자). MACRO_KEY가 설정돼 있으면 ?key= 필요."""
+    from flask import request
+    key = os.environ.get("MACRO_KEY")
+    if key and request.args.get("key") != key:
+        return jsonify({"error": "key 필요"}), 403
+    ok, rows = r_cmd("LRANGE", CLOSED_KEY, 0, -1)
+    if not ok:
+        return jsonify({"error": str(rows)[:200]}), 500
+    out = []
+    for x in rows or []:
+        try:
+            out.append(json.loads(x))
+        except Exception:
+            continue
+    return jsonify({"n": len(out), "closed": out})
 
 
 @fr_bp.route("/fr/test")
