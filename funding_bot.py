@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-이벤트 신호 봇 (페이퍼 트레이딩 기록 + 텔레그램 알림) — 빌드 2026-12-06a
+이벤트 신호 봇 (페이퍼 트레이딩 기록 + 텔레그램 알림) — 빌드 2026-12-08a
   FR  펀딩비 숏쏠림 롱      (횡보 쪽 · v5 변형 D)
   VS  거래량 폭발 추종       (추세 쪽 · 2026-10-22 사전등록 검증 A·B 합격)
 
@@ -37,7 +37,8 @@ VS  대상 VS_SYMBOLS 39개 (검증 A·B 코인 합집합)
     → 매 실행 후 진행 정보를 Upstash fr:info에 저장(시간당 1회), 다른 프로세스면 Upstash에서 읽어 표시
 데이터 안전장치 (2026-12-06a · 필터 규칙은 그대로)
     필터용 금리: 재무부 실패 시 FRED DFII10·DGS10로 자동 대체 (같은 원천 숫자)
-    금리 데이터가 4일 넘게 갱신 안 되면 텔레그램 경고 1회 (7일 넘으면 규칙상 필터가 꺼진다는 안내)
+    금리 데이터가 미국 영업일 기준 3일 넘게 밀리면 텔레그램 경고 1회 (12/08a: 달력일 4일 → 영업일 기준,
+      주말·FRED 하루 지연만으로는 울리지 않음) · 금리 확인 주기 11시간 → 3시간, 출처(재무부/FRED) 표시
     /fr/export?key=… : 청산 기록 원본(fr:closed) 내려받기 → 12/22 판정 스크립트(fr_judge.py)용
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -84,7 +85,7 @@ MACRO_N = 20              # 비교 기간: 20영업일
 MACRO_TAG_BP = 10         # 국면 태그 경계 (±10bp)
 MACRO_ALERT_BP = 25       # 알림 기준 (±25bp)
 MACRO_LEVEL = 2.40        # 레벨 알림 (%)
-MACRO_REFRESH_H = 11      # 하루 2회 갱신
+MACRO_REFRESH_H = 3       # 3시간마다 확인 (새 관측일일 때만 반영·알림)
 
 # 신호 on/off — Render 환경변수로 조절 (0 = 신규 진입 중단, 보유분 청산·기록은 계속)
 #   FR_ENABLE / VS_LONG_ENABLE / VS_SHORT_ENABLE   (기본 1)
@@ -303,7 +304,7 @@ def macro_line(m):
     if not m:
         return "미 실질금리: 데이터 없음"
     return (f"미 10년 실질금리 {m['real']:.2f}% (20일 {m['d_real']:+.0f}bp · {m['tag']}) "
-            f"· 명목 {m['nom']:.2f}% · 기대인플레 {m['be']:.2f}% [{m['date']}]")
+            f"· 명목 {m['nom']:.2f}% · 기대인플레 {m['be']:.2f}% [{m['date']}]") + (f" · 출처 {m['src']}" if m.get('src') else "")
 
 
 def macro_alerts(m):
@@ -329,6 +330,8 @@ def update_macro(state, now_ms, get_series=treasury_series, send=telegram):
         return False
     state["macro_checked"] = now_ms
     m = with_timeout(macro_snapshot, 60, get_series)   # 데이터 출처가 멈춰도 최대 60초
+    if get_series is treasury_series:
+        m["src"] = _tsy_cache.get("src")
     old = state.get("macro") or {}
     if m["date"] == old.get("date"):
         return True
@@ -344,21 +347,34 @@ def update_macro(state, now_ms, get_series=treasury_series, send=telegram):
     return True
 
 
-MACRO_WARN_DAYS = 4
+MACRO_WARN_BDAYS = 3
+
+
+def _bdays_missing(data_date, now_ms):
+    """data_date 다음 날부터 '미국 기준 어제'까지 빠진 평일 수 (오늘 값은 아직 안 나왔다고 봄)."""
+    today_us = (datetime.fromtimestamp(now_ms / 1000, timezone.utc) - timedelta(hours=5)).date()
+    d = datetime.strptime(data_date, "%Y-%m-%d").date() + timedelta(days=1)
+    n = 0
+    while d < today_us:
+        n += d.weekday() < 5
+        d += timedelta(days=1)
+    return n
 
 
 def macro_stale_check(state, now_ms, send=telegram):
-    """금리 데이터가 오래되면 경고 1회 (필터 동작은 바꾸지 않음)."""
+    """금리 데이터가 영업일 기준으로 밀리면 경고 1회 (필터 동작은 바꾸지 않음)."""
     m = state.get("macro")
     if not m:
         return
+    miss = _bdays_missing(m["date"], now_ms)
     age = (datetime.fromtimestamp(now_ms / 1000, timezone.utc).date()
            - datetime.strptime(m["date"], "%Y-%m-%d").date()).days
-    if age > MACRO_WARN_DAYS and state.get("macro_stale_warned") != m["date"]:
+    if miss >= MACRO_WARN_BDAYS and state.get("macro_stale_warned") != m["date"]:
         state["macro_stale_warned"] = m["date"]
-        send(f"⚠️ [필터] 실질금리 데이터가 {age}일째 갱신 안 됨 (마지막 {m['date']}, 현재 국면 {m['tag']})\n"
-             f"{MACRO_STALE_DAYS}일을 넘으면 규칙상 필터가 꺼져 롱 신규 진입이 열립니다. "
-             f"/fr/test 로 데이터 연결을 확인하세요.")
+        send(f"⚠️ [필터] 실질금리 데이터가 영업일 {miss}일치 밀림 (마지막 {m['date']}, 국면 {m['tag']}"
+             f"{', 출처 ' + m['src'] if m.get('src') else ''})\n"
+             f"달력일 {MACRO_STALE_DAYS}일을 넘으면(현재 {age}일) 규칙상 필터가 꺼져 롱 신규 진입이 열립니다. "
+             f"/fr/test 로 확인하세요.")
 
 
 def fmt_t(ms):
